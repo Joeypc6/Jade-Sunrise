@@ -1,17 +1,19 @@
 # Jade for Sunrise
 
+**Sunrise Dev 814d486 alpha.** See the [project page](https://joeypc6.github.io/Jade-Sunrise/) for compatibility. In-game overlay verification on this Dev build is pending.
+
+
 <p align="center"><img src="docs/images/icon.png" alt="Jade" width="128"></p>
 
-Jade (Snownee, [CC BY-NC-SA 4.0](LICENSE)) as a native mod on Sunrise's mod API: Hooks only, no mixins and no
-`[[inject]]`. It shows what you are looking at: the block, fluid or entity, its mod, its harvest tool, and what's inside.
-An unofficial port; the code is a rewrite of Jade's logic on Sunrise's APIs. See `NOTICE` for credits.
+Jade 26.3.5 (Snownee, [CC BY-NC-SA 4.0](LICENSE)) as a native mod on Sunrise's mod API. It uses hooks only, with no
+`[native.*]` rows. It shows what you are looking at: the block, fluid or entity, its mod, its harvest tool, and what's
+inside. The code is a rewrite of Jade's logic on Sunrise's API, checked against the decompiled jar. Jade's language
+files, GUI sprites and themes are included unchanged. This is an unofficial port: see `NOTICE` for credits.
 
-- **Mod id** `jade`, **version** 26.3.8.
-- **Game build:** pinned to the Sunrise Nightly of 2026-11-19, game commit
-  `ed3ac19558d8dc1092c431312848cbb58fb01e41` (`nightly-2026-11-19-ed3ac19`), Minecraft 26.3. The launcher compiles the
-  mod against that build's prebuilt game; a newer Nightly needs a repinned release.
-- **Install:** in Sunrise's launcher, Mods › Add from GitHub with this repository, or put the release's
-  `jade-26.3.8.smod` in an instance's mods. Native code is not sandboxed: the launcher asks you to trust it.
+- **Mod id:** `jade`. The version is in `sunrise-mod.toml`.
+- **Game build:** pinned to Sunrise `main` commit `1427a62e9c59` (`sunrise-mod.toml`), Minecraft 26.3. The launcher
+  compiles the mod against that build's prebuilt game, so a newer build needs a repinned release.
+- **Install:** find Jade in Discover in Sunrise's launcher.
 - **Licence:** CC BY-NC-SA 4.0, like Jade itself: free to use and share, not for commercial use, and changes are
   shared under the same licence.
 
@@ -20,10 +22,10 @@ An unofficial port; the code is a rewrite of Jade's logic on Sunrise's APIs. See
 ## What it does
 
 - **The overlay** for blocks, fluids and entities: title, icon, harvest tool, mod name, breaking progress, containers'
-  contents and energy, and other mods' lines (through the provider API below). Lite mode, extended reach, ignore
-  lists, scale, position, opacity and fade, as in Jade.
-- **Themes:** Jade's seven and any a resource pack adds (`assets/<ns>/jade_themes/**.json`).
-- **Config screens and profiles:** the four screens, search, profiles #0 to #3 (`config/jade/profile-<n>.json`).
+  contents and energy, status effects, and other mods' lines (through the provider API below). Lite mode, extended
+  reach, ignore lists, scale, position, opacity and fade, as in Jade.
+- **Themes:** Jade's seven, and any a resource pack adds (`assets/<ns>/jade_themes/**.json`).
+- **Config screens and profiles:** the four screens (widgets, paged), search, mod names from the installed mods, the fire ignite and burn odds lines, Open Config Folder, and profiles #0 to #3 (`config/jade/profile-<n>.json`).
 - **Keys** (Controls, category Jade): Open Config, Show Overlay, Toggle Fluid, Show Recipes, Show Uses, Narrate, Show
   Details, Use Profile #0 to #3.
 - **Commands:** `/jadec config | pin | handlers | use_profile <n> | generate_server_overrides` (client),
@@ -31,6 +33,32 @@ An unofficial port; the code is a rewrite of Jade's logic on Sunrise's APIs. See
 - **Multiplayer safety:** the server answers only for blocks and entities in the player's level and reach, caps the
   size and rate of requests, keeps command blocks' commands and loot tables to operators, and shows a locked container
   as locked.
+
+## Differences from the original
+
+Each of these waits on a piece of Sunrise's mod API, filed on Sunrise:
+
+- **Entities on a server without Jade.** The client can't read an entity's type, item, pose or synced data yet, so on
+  a server without Jade an entity shows no overlay (sunrise-org/sunrise#4741, #5321, #5498). With Jade on the server,
+  every line shows.
+- **Dropped items' tooltip lines.** The item's own tooltip lines aren't shown under a dropped item
+  (sunrise-org/sunrise#5332).
+- **Narrator.** Narrate stays silent while the Narrator option is "Chat only"; Jade speaks then (sunrise-org/sunrise#5496).
+
+These are not done yet in the port itself:
+
+- **Provider API.** Other mods get Jade's main provider calls, but not provider priorities, the render, ray-trace and
+  tooltip callbacks, custom config types or the harvest tool registry.
+- **Pin.** `/jadec pin` pins the overlay in place, without Jade's interactive pin screen.
+- **Config screens.** They are built from Sunrise's screen widgets. Each change is kept at once, with Done instead of
+  Save & Quit and Cancel. Rows are paged with a pager and the search box, with no scrolling list, navigation column or
+  cards until a scroll panel with interactive rows exists (sunrise-org/sunrise#7273). Escape closes the whole screen
+  and can't unbind a key. Other mods' options are on/off toggles only.
+- **Smaller things:**
+  - a campfire's cook time is shown as text, not over the item;
+  - plural and gender forms in translations always take "other", and right-to-left layout isn't supported;
+  - the REI, Polydex and Tech Reborn energy compatibility and the debug plugin aren't ported. Recipe lookup works
+    through JEI.
 
 ## For other mods
 
