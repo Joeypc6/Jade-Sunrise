@@ -272,9 +272,13 @@ fn block_request(
     };
     REQUEST_HIT.with_borrow_mut(|h| *h = hit);
     let mut lines = Vec::new();
-    vanilla_block(host, &req, p, level, slot, &mut lines);
-    for provider in api::registry(|r| r.server.clone()) {
-        provider(host, &req, &mut lines);
+    if double_chest_locked(host, level, pos, &block) {
+        lines.push(Line::text(tr("jade.locked", "Inventory is locked", &[])));
+    } else {
+        vanilla_block(host, &req, p, level, slot, &mut lines);
+        for provider in api::registry(|r| r.server.clone()) {
+            provider(host, &req, &mut lines);
+        }
     }
     REQUEST_HIT.with_borrow_mut(|h| *h = None);
     // BlockState.getCloneItemStack (pick block): the item the block's icon shows, mod blocks' own included.
@@ -749,6 +753,55 @@ fn fluid_lines(
             ));
         }
         return;
+    }
+}
+
+fn locked_chest_halves(
+    pos: [i32; 3],
+    halves: [Option<[i32; 3]>; 2],
+    mut locked: impl FnMut([i32; 3]) -> bool,
+) -> bool {
+    let [Some(first), Some(second)] = halves else { return true };
+    first == second || (first != pos && second != pos) || locked(first) || locked(second)
+}
+
+fn double_chest_locked(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], block: &str) -> bool {
+    let chest = block.strip_prefix("minecraft:").is_some_and(|id| {
+        matches!(id, "chest" | "trapped_chest") || id.ends_with("copper_chest")
+    });
+    if !chest || !matches!(level.block_property(host, pos, "type"), Some("left" | "right")) {
+        return false;
+    }
+    let Some(items) = level.capability(host, &ITEMS, pos, None) else { return true };
+    if items.size(host) != 54 {
+        return true;
+    }
+    // The vanilla ITEMS handler reports the owning block for each 27-slot half.
+    let halves = [0, 27].map(|i| items.backing(host, i).filter(|slot| slot.level == level).map(|slot| slot.pos));
+    // The SDK exposes lock data, but no LockCode.canUnlock query. Keep both halves
+    // out of the overlay whenever either is locked or its block entity is unavailable.
+    locked_chest_halves(pos, halves, |half| {
+        host.block_entity(level, half)
+            .is_none_or(|be| be.lock(host).is_some_and(|lock| !lock.is_empty()))
+    })
+}
+
+#[cfg(test)]
+mod chest_tests {
+    use super::locked_chest_halves;
+
+    #[test]
+    fn either_locked_half_hides_the_double_chest_from_both_sides() {
+        let left = [0, 64, 0];
+        let right = [1, 64, 0];
+        let halves = [Some(right), Some(left)];
+        for target in [left, right] {
+            assert!(!locked_chest_halves(target, halves, |_| false));
+            for locked in [left, right] {
+                assert!(locked_chest_halves(target, halves, |half| half == locked));
+            }
+        }
+        assert!(locked_chest_halves(left, [Some(left), None], |_| false));
     }
 }
 
