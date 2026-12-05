@@ -10,7 +10,7 @@ use mod_api::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const ID: &str = "jade";
 
@@ -23,6 +23,50 @@ pub fn settings_epoch() -> u32 {
 
 pub fn settings_changed() {
     EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A config screen's edits are staged (BaseOptionsScreen): kept and read back at once, written by Save & Quit, thrown
+/// away by Cancel (`invalidate`, the file read again).
+static STAGED: AtomicBool = AtomicBool::new(false);
+
+/// A config screen opened: changes from now on aren't written until `save_edits`.
+pub fn begin_edit() {
+    STAGED.store(true, Ordering::Relaxed);
+}
+
+/// Save & Quit: the staged changes written.
+pub fn save_edits(host: &dyn Host) {
+    STAGED.store(false, Ordering::Relaxed);
+    write_values(host);
+    settings_changed();
+}
+
+/// Cancel: the staged changes dropped, the file read again.
+pub fn cancel_edits() {
+    STAGED.store(false, Ordering::Relaxed);
+    reload();
+}
+
+/// The screen went another way: the changes stay as they are, unwritten until the next write (as Java's in-memory
+/// config).
+pub fn end_edit() {
+    STAGED.store(false, Ordering::Relaxed);
+}
+
+/// What is kept now written whatever is staged (PreviewOptionsScreen's Preview button runs the saver).
+pub fn save_now(host: &dyn Host) {
+    write_values(host);
+    settings_changed();
+}
+
+/// Reload Plugins: the overrides and ignore lists read again, this game's values (maybe staged) kept.
+pub fn reload_keep_values(host: &dyn Host) {
+    ensure(host);
+    let values = store(|s| s.values.clone());
+    reload();
+    ensure(host);
+    store(|s| s.values = values);
+    settings_changed();
 }
 
 pub(crate) struct Store {
@@ -181,6 +225,12 @@ pub fn reload() {
 }
 
 fn save(host: &dyn Host) {
+    if !STAGED.load(Ordering::Relaxed) {
+        write_values(host);
+    }
+}
+
+fn write_values(host: &dyn Host) {
     let map: serde_json::Map<String, Value> = store(|s| {
         s.values
             .iter()
@@ -206,13 +256,19 @@ static PLAYERS: Mutex<Option<HashMap<u128, HashMap<String, String>>>> = Mutex::n
 
 /// A client's values: only known keys, short values, and at most this many.
 pub fn set_player_values(player: u128, text: &str) {
-    let known = |k: &str| {
-        option(k).is_some() || crate::api::registry(|r| r.options.iter().any(|(o, _, _)| *o == k))
+    // A plugin's typed option takes what its kind does (a text up to 256 bytes); the rest short values of known keys.
+    let known = |k: &str, v: &str| match crate::api::typed_option(k) {
+        Some(t) => t.accepts(v),
+        None => {
+            v.len() <= 48
+                && (option(k).is_some()
+                    || crate::api::registry(|r| r.options.iter().any(|(o, _, _)| *o == k)))
+        }
     };
     let map: HashMap<String, String> = text
         .split('\u{1f}')
         .filter_map(|kv| kv.split_once('='))
-        .filter(|(k, v)| v.len() <= 48 && known(k))
+        .filter(|(k, v)| known(k, v))
         .take(512)
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
@@ -253,6 +309,9 @@ pub fn values_for_server(host: &dyn Host) -> String {
     for (k, _, _) in crate::api::registry(|r| r.options.clone()) {
         out.push(format!("{k}={}", opt(host, k)));
     }
+    for k in crate::api::registry(|r| r.typed.iter().map(|t| t.key).collect::<Vec<_>>()) {
+        out.push(format!("{k}={}", opt(host, k)));
+    }
     out.join("\u{1f}")
 }
 
@@ -265,6 +324,7 @@ fn default_of(key: &str) -> Option<String> {
             .iter()
             .find(|(k, _, _)| *k == key)
             .map(|(_, _, d)| d.to_string())
+            .or_else(|| r.typed.iter().find(|t| t.key == key).map(|t| t.default.clone()))
     })
 }
 
@@ -355,6 +415,7 @@ fn profile_keys() -> Vec<String> {
         r.options
             .iter()
             .map(|(k, _, _)| (*k).to_owned())
+            .chain(r.typed.iter().map(|t| t.key.to_owned()))
             .collect::<Vec<_>>()
     }));
     keys
@@ -425,7 +486,8 @@ pub fn reset(host: &dyn Host) {
         s.values.remove("profile");
         s.values.remove("enable_profiles");
     });
-    save(host);
+    // Written even while a screen stages its edits: Java's reset saves at once.
+    write_values(host);
     settings_changed();
 }
 
@@ -504,7 +566,7 @@ pub fn value_text(h: &dyn ClientHost, o: &Opt, value: &str) -> String {
 
 /// What a value of an option is called in the jar's language files (`OptionsList.choices`: the option's key and the
 /// enum's name).
-fn value_lang_key(option: &str, value: &str) -> Option<String> {
+pub(crate) fn value_lang_key(option: &str, value: &str) -> Option<String> {
     let enum_name = match (option, value) {
         (_, "true") => return Some("options.on".to_owned()),
         (_, "false") => return Some("options.off".to_owned()),
