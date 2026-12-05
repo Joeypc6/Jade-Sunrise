@@ -2577,7 +2577,7 @@ pub fn draw_layer(h: &dyn ClientHost, d: &mut dyn DrawContext) {
     });
     let previewing = crate::config_ui::wants_box();
     // Hide from GUIs (a config screen with the preview shows it over itself), the player list, Show Overlay off.
-    let screen_hides = !previewing && !h.playing() && on(h, "hide_from_guis");
+    let screen_hides = !previewing && !h.playing() && on(h, "hide_from_guis") && !crate::config_ui::pinned();
     let list_hides = on(h, "hide_from_tab_list") && crate::keys::player_list_down(h);
     if !h.on(opts::ID)
         || h.local_player().is_none()
