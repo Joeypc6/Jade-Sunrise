@@ -1035,8 +1035,9 @@ fn vanilla_block(
                     _ => l = l.with(Line::item_with(id, *n, c.clone())),
                 }
             }
+            // Registered as item storage (VanillaPlugin.registerItemStorage), so ItemStorageProvider's priority 1000.
             if !l.els.is_empty() {
-                lines.push(l);
+                lines.push(l.with(El::Priority(1000)));
             }
             items_done = true;
         }
