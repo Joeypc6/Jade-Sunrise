@@ -621,14 +621,15 @@ pub fn lines(
             });
         }
     }
-    // AnimalOwnerProvider: a tamed animal's owner (a player in the world, or the uuid).
+    // AnimalOwnerProvider: a tamed animal's owner by name; no line when the name isn't known (Java's
+    // PlayerNameLookup and ClientProxy.lookupPlayerName both null). Offline owners' names from the
+    // server's profile cache are not readable here.
     if on(host, "animal_owner")
         && let Some(owner) = living.and_then(|l| l.owner(host))
-    {
-        let name = host
+        && let Some(name) = host
             .player(owner)
             .and_then(|o| o.name(host).map(str::to_owned))
-            .unwrap_or_else(|| format!("{owner:032x}"));
+    {
         lines.push(Line::text(tr(
             "jade.owner",
             "Owner: %s",

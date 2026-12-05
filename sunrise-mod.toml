@@ -1,6 +1,6 @@
 id = "jade"
 name = "Jade"
-version = "26.3.17-alpha.2"
+version = "26.3.17"
 description = "Shows what you are looking at. A port of Jade (Snownee, CC BY-NC-SA 4.0) to Sunrise's mod API."
 authors = ["Sunrise port: Joeypc6", "Snownee", "arismoko"]
 api = "0.2"
@@ -15,6 +15,8 @@ issues = "https://github.com/Joeypc6/Jade-Sunrise/issues"
 [dependencies]
 # The commands menu (/<id>, assets/<id>/commands) is drawn by the shared guide, when installed.
 guideme = { version = "^0.1", optional = true }
+# JEICompat: Show Recipes and Show Uses open the built-in recipe viewer, when it is on.
+jei = { version = "^26.3", optional = true }
 
 [native]
 game = "26.3"

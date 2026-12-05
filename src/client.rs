@@ -187,13 +187,36 @@ pub fn tick(h: &mut dyn ClientHost) {
     // JEICompat: the recipe viewer's recipes or uses of the looked-at item.
     if let Some(uses) = with(|c| c.lookup.take())
         && let Some(item) = target_item(h)
-        && let Some(f) = crate::api::registry(|r| r.lookup)
     {
-        f(h, &item, uses);
+        match crate::api::registry(|r| r.lookup) {
+            Some(f) => {
+                f(h, &item, uses);
+            }
+            None => jei_lookup(h, &item, uses),
+        }
     }
     sync_settings(h);
     request(h);
 }
+
+/// JEICompat: `IRecipesGui.show` with an item stack focus, INPUT for Show Uses and OUTPUT for Show Recipes.
+#[cfg(feature = "jei")]
+fn jei_lookup(h: &mut dyn ClientHost, item: &str, uses: bool) {
+    let Some(key) = crate::gfx::item_key(h, item) else {
+        return;
+    };
+    let ingredient = jei::TypedIngredient::item(ItemStack::of(key));
+    let focus = if uses {
+        jei::Focus::input(ingredient)
+    } else {
+        jei::Focus::output(ingredient)
+    };
+    jei::gui::open_focus(h, focus, "game", None);
+}
+
+/// Without a recipe viewer the keys do nothing, as Jade's do.
+#[cfg(not(feature = "jei"))]
+fn jei_lookup(_: &mut dyn ClientHost, _: &str, _: bool) {}
 
 /// The item of what is looked at (the box's icon).
 fn target_item(h: &dyn ClientHost) -> Option<String> {
