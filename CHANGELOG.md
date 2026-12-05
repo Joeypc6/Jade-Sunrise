@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (26.3.17)
+## 26.3.17 (2026-12-05)
 
 Targets Sunrise Dev 814d486. Audit: 91% of Jade 26.3.5 (43 of 47 rows Same, each checked in game; see
 PARITY.md).
