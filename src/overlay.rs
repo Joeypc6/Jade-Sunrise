@@ -1837,7 +1837,11 @@ pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
     let mut badge = false;
     let (mut icon, mut icon_components, title, ns, kind) = match seen {
         Seen::Block {
-            pos, block, state, ..
+            pos,
+            block,
+            state,
+            real,
+            ..
         } => {
             let target = Target::Block {
                 pos: *pos,
@@ -1874,6 +1878,12 @@ pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
                         "minecraft".to_owned(),
                         None,
                     )
+                }
+                // A block shown as another (camouflage or a ray-trace callback): the shown block's own item, as Java
+                // picks from the accessor's replaced state; the picks at the position are the real block's.
+                None if block != real => {
+                    let ns = block.split_once(':').map_or("minecraft", |(n, _)| n).to_owned();
+                    (block_item(h, block), None, block_name(h, block), ns, None)
                 }
                 None => {
                     let item = with(|c| {
