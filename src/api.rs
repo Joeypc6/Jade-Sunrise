@@ -502,6 +502,8 @@ pub(crate) struct Registry {
     pub names: Vec<NameProvider>,
     /// key, label, default.
     pub options: Vec<(&'static str, &'static str, bool)>,
+    /// The options that aren't on/off (`register_option_cycle`, `_slider`, `_text`).
+    pub typed: Vec<TypedOption>,
     /// Namespace or block id: items, energy, fluids left out.
     pub hidden: Vec<(&'static str, [bool; 3])>,
     pub mod_names: Vec<(&'static str, &'static str)>,
@@ -519,6 +521,7 @@ pub(crate) static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     progress: Vec::new(),
     names: Vec::new(),
     options: Vec::new(),
+    typed: Vec::new(),
     hidden: Vec::new(),
     mod_names: Vec::new(),
     lookup: None,
@@ -892,6 +895,142 @@ pub fn register_option(key: &'static str, label: &'static str, default_on: bool)
 /// they have off); elsewhere it is this game's own setting.
 pub fn plugin_on(host: &dyn Host, key: &str) -> bool {
     crate::opts::on(host, key)
+}
+
+/// What a plugin's option that isn't on/off takes (IWailaClientRegistration.addConfig's other overloads).
+#[derive(Clone, Copy)]
+pub(crate) enum OptionKind {
+    /// One of the values (value, label): an enum's CycleButton.
+    Cycle(&'static [(&'static str, &'static str)]),
+    /// A number from `min` to `max` in steps of `step` (whole numbers when the step is): a slider.
+    Slider { min: f64, max: f64, step: f64 },
+    /// A text the validator passes: an input box, red while it doesn't.
+    Text(fn(&str) -> bool),
+}
+
+/// A plugin's option that isn't on/off.
+#[derive(Clone)]
+pub(crate) struct TypedOption {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub default: String,
+    pub kind: OptionKind,
+}
+
+impl TypedOption {
+    /// Whether `value` is one this option can hold (a text up to 256 bytes).
+    pub fn accepts(&self, value: &str) -> bool {
+        match self.kind {
+            OptionKind::Cycle(values) => values.iter().any(|(v, _)| *v == value),
+            OptionKind::Slider { min, max, .. } => value
+                .parse::<f64>()
+                .is_ok_and(|v| v.is_finite() && v >= min && v <= max),
+            OptionKind::Text(valid) => value.len() <= 256 && valid(value),
+        }
+    }
+}
+
+/// The typed option `key`, if a plugin added one.
+pub(crate) fn typed_option(key: &str) -> Option<TypedOption> {
+    registry(|r| r.typed.iter().find(|t| t.key == key).cloned())
+}
+
+fn add_typed(option: TypedOption) {
+    let added = registry(|r| {
+        let new = !r.options.iter().any(|(k, _, _)| *k == option.key)
+            && !r.typed.iter().any(|t| t.key == option.key);
+        if new {
+            r.typed.push(option);
+        }
+        new
+    });
+    if added {
+        crate::opts::settings_changed();
+    }
+}
+
+/// A slider's value as kept: a whole number when the step is one, else up to two places.
+pub(crate) fn slider_text(value: f64, step: f64) -> String {
+    if step >= 1.0 && step.fract() == 0.0 {
+        format!("{}", value.round() as i64)
+    } else {
+        crate::opts::trim2(value)
+    }
+}
+
+/// IWailaClientRegistration.addConfig with an enum: an option in Plugin Settings that steps through `values`
+/// (`(value, label)`, the value kept), starting at `default` (once). Keys as [`register_option`]; read it with
+/// [`plugin_value`].
+pub fn register_option_cycle(
+    key: &'static str,
+    label: &'static str,
+    default: &'static str,
+    values: &'static [(&'static str, &'static str)],
+) {
+    add_typed(TypedOption {
+        key,
+        label,
+        default: default.to_owned(),
+        kind: OptionKind::Cycle(values),
+    });
+}
+
+/// IWailaClientRegistration.addConfig with an int or float and a slider: a number from `min` to `max`, moved in steps
+/// of `step` (a step of 1 keeps whole numbers), starting at `default` (once). Read it with [`plugin_num`].
+pub fn register_option_slider(
+    key: &'static str,
+    label: &'static str,
+    default: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+) {
+    let (min, max) = if min <= max { (min, max) } else { (max, min) };
+    add_typed(TypedOption {
+        key,
+        label,
+        default: slider_text(default.clamp(min, max), step),
+        kind: OptionKind::Slider {
+            min,
+            max,
+            step: if step > 0.0 { step } else { 0.01 },
+        },
+    });
+}
+
+/// IWailaClientRegistration.addConfig with a String and a validator: an input box, starting at `default` (once).
+/// Save & Quit refuses while the text doesn't pass `valid`; a text of more than 256 bytes isn't kept. Read it with
+/// [`plugin_value`].
+pub fn register_option_text(
+    key: &'static str,
+    label: &'static str,
+    default: &'static str,
+    valid: fn(&str) -> bool,
+) {
+    add_typed(TypedOption {
+        key,
+        label,
+        default: default.to_owned(),
+        kind: OptionKind::Text(valid),
+    });
+}
+
+/// A plugin option's value as kept (a cycle's value, a slider's number, the text). In a server provider it is the
+/// asking player's, as [`plugin_on`].
+pub fn plugin_value(host: &dyn Host, key: &str) -> String {
+    crate::opts::opt(host, key)
+}
+
+/// A plugin option's number: a slider's value, in its range; its default when what is kept isn't a number.
+pub fn plugin_num(host: &dyn Host, key: &str) -> f64 {
+    let typed = typed_option(key);
+    let value = crate::opts::opt(host, key).parse::<f64>().ok().filter(|v| v.is_finite());
+    match (value, typed) {
+        (Some(v), Some(TypedOption { kind: OptionKind::Slider { min, max, .. }, .. })) => v.clamp(min, max),
+        (Some(v), _) => v,
+        (None, Some(t)) => t.default.parse().unwrap_or(0.0),
+        (None, None) => 0.0,
+    }
 }
 
 /// While a server provider answers a block request: where the player's crosshair meets the block.

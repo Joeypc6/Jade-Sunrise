@@ -15,7 +15,9 @@
 mod api;
 mod client;
 mod commands_menu;
+mod config_list;
 mod config_ui;
+mod config_widgets;
 mod entities;
 mod facts;
 mod gfx;
@@ -148,6 +150,26 @@ impl Hooks for Mod {
             event.new_effect.id,
             event.new_effect.amplifier,
         );
+    }
+
+    fn screen_key_pressed_pre(&self, host: &mut dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
+        // Jade's screens: Escape back one screen, the key being bound, PinScreen's Ctrl+C.
+        if event.screen.mod_screen == Some(opts::ID) && config_ui::key_pressed(host, event.key, event.modifiers) {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn screen_transparent_background(
+        &self,
+        host: &dyn ClientHost,
+        _event: &mut ScreenTransparentBackgroundEvent<'_>,
+    ) -> Flow {
+        // PinScreen draws no background.
+        if host.mod_screen() == Some(opts::ID) && config_ui::pinned() {
+            return Flow::Cancel;
+        }
+        Flow::Continue
     }
 
     fn screen_init_post(&self, host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {

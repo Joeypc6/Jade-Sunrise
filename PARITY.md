@@ -4,7 +4,7 @@ Audited 2026-12-05. Original: Jade 26.3.5 (Snownee).
 
 **Parity: 38% (18 of 47 rows are Same).**
 
-Same 18, Differs 6, Missing 8, Engine-blocked 4, Untested 11.
+Same 18, Differs 2, Missing 8, Engine-blocked 3, Untested 16.
 
 Parity is the number of Same rows divided by all rows, rounded to a whole number. A row without test or in-game evidence is Untested and does not count as Same.
 
@@ -34,14 +34,14 @@ Parity is the number of Same rows divided by all rows, rounded to a whole number
 | Options | Seven themes | Same | In-game test: every theme. |
 | Options | Themes from resource packs | Untested | Code present; not tested. |
 | Options | Profiles #0 to #3 (presets) | Same | In-game test. |
-| Config | Config screens: widgets, search, mod names | Differs | Built from Sunrise's widgets; changes are kept at once, with Done instead of Save & Quit and Cancel. |
-| Config | Scrolling list, navigation column and cards in the config screens | Engine-blocked | Waits on a scroll panel with interactive rows: [sunrise-org/sunrise#7273](https://github.com/sunrise-org/sunrise/issues/7273). |
-| Config | Escape closes one screen and a key can be unbound | Differs | Escape closes the whole screen and cannot unbind a key. |
-| Config | Other mods' options in the config screens | Differs | Shown as on/off toggles only. |
+| Config | Config screens: widgets, search, mod names, Save & Quit and Cancel | Untested | Ported 1:1 (BaseOptionsScreen): changes staged, Save & Quit writes, Cancel reads the file again and puts key binds back; not checked in game. |
+| Config | Scrolling list, navigation column and cards in the config screens | Untested | Jade's own list widget (smooth scroll, OptionsNav, cards with the secondary-options popup); not checked in game. |
+| Config | Escape closes one screen and a key can be unbound | Untested | Escape goes back one screen (with Cancel's effect) and unbinds a key being set; not checked in game. |
+| Config | Other mods' options in the config screens | Untested | On/off, cycle, slider and text options (`register_option_cycle`, `_slider`, `_text`); not checked in game. |
 | Config | Open Config Folder; Options > Mods Config button | Untested | Present; not checked. |
 | Keys | Open Config, Show Overlay, Toggle Fluid, Show Recipes, Show Uses, Narrate, Show Details, Use Profile #0 to #3 | Untested | Present under Controls; not checked key by key. |
 | Commands | /jadec config | Same | In-game test. |
-| Commands | /jadec pin (interactive pin screen) | Differs | Pins the overlay in place without Jade's interactive pin screen. |
+| Commands | /jadec pin (interactive pin screen) | Untested | PinScreen: the box frozen with no background, Escape closes, Ctrl+C copies the box's text (the whole box, not the element under the pointer); not checked in game. |
 | Commands | /jadec handlers, use_profile, generate_server_overrides | Untested | Present; not run. |
 | Commands | /jade show and hide (operators) | Same | In-game test, including the host's hide reaching a guest. |
 | Commands | Game rule jade:max_position_deviation | Same | In-game test. |

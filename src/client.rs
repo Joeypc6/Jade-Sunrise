@@ -410,7 +410,7 @@ fn command(h: &mut dyn ClientHost, invocation: &CommandInvocation) -> Option<i32
             opts::use_profile(h, n);
             say(h, format!("Jade profile #{n}"));
         }
-        ["pin"] => with(|c| c.pin_requested = true),
+        ["pin"] => crate::config_ui::request_pin(),
         ["handlers"] => {
             let ok = opts::dump_handlers(h);
             let t = if ok { tr(h, "command.jade.dump.success", "Dumped successfully") } else { "Couldn't write config/jade/handlers.md".to_owned() };

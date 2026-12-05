@@ -25,7 +25,7 @@ files, GUI sprites and themes are included unchanged. This is an unofficial port
   contents and energy, status effects, and other mods' lines (through the provider API below). Lite mode, extended
   reach, ignore lists, scale, position, opacity and fade, as in Jade.
 - **Themes:** Jade's seven, and any a resource pack adds (`assets/<ns>/jade_themes/**.json`).
-- **Config screens and profiles:** the four screens (widgets, paged), search, mod names from the installed mods, the fire ignite and burn odds lines, Open Config Folder, and profiles #0 to #3 (`config/jade/profile-<n>.json`).
+- **Config screens and profiles:** the four screens (scrolling list, navigation column, cards, Save & Quit and Cancel), search, mod names from the installed mods, the fire ignite and burn odds lines, Open Config Folder, and profiles #0 to #3 (`config/jade/profile-<n>.json`).
 - **Keys** (Controls, category Jade): Open Config, Show Overlay, Toggle Fluid, Show Recipes, Show Uses, Narrate, Show
   Details, Use Profile #0 to #3.
 - **Commands:** `/jadec config | pin | handlers | use_profile <n> | generate_server_overrides` (client),
@@ -48,12 +48,9 @@ Each of these waits on a piece of Sunrise's mod API, filed on Sunrise:
 These are not done yet in the port itself:
 
 - **Provider API.** Other mods get Jade's main provider calls, but not provider priorities, the render, ray-trace and
-  tooltip callbacks, custom config types or the harvest tool registry.
-- **Pin.** `/jadec pin` pins the overlay in place, without Jade's interactive pin screen.
-- **Config screens.** They are built from Sunrise's screen widgets. Each change is kept at once, with Done instead of
-  Save & Quit and Cancel. Rows are paged with a pager and the search box, with no scrolling list, navigation column or
-  cards until a scroll panel with interactive rows exists (sunrise-org/sunrise#7273). Escape closes the whole screen
-  and can't unbind a key. Other mods' options are on/off toggles only.
+  tooltip callbacks or the harvest tool registry.
+- **Pin.** `/jadec pin`'s screen copies the whole box with Ctrl+C, not the element under the pointer, and its elements
+  don't take clicks.
 - **Smaller things:**
   - a campfire's cook time is shown as text, not over the item;
   - plural and gender forms in translations always take "other", and right-to-left layout isn't supported;
