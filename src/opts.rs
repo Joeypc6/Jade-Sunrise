@@ -893,8 +893,8 @@ pub const OPTIONS: &[Opt] = &[
 ];
 
 /// A language file's pattern with its arguments: `%s`, `%d`, `%1$s` and `%%` (Component.translatable, String.format),
-/// `{0}`, `{1,choice,...}` and `{1,select,...}` (JadeClient.formatString's MessageFormat; `select` always takes `other`, as
-/// this port has no JadeLanguages name classes). What an argument says isn't read again.
+/// `{0}`, `{1,choice,...}` and `{1,select,...}` (JadeClient.formatString's MessageFormat; `select` takes the case named
+/// by the argument, else `other`, and fills the case's own `{n}`). What an argument says isn't read again.
 pub fn fill(pattern: &str, args: &[&str]) -> String {
     let arg = |n: usize| args.get(n).copied().unwrap_or("");
     let c: Vec<char> = pattern.chars().collect();
@@ -948,11 +948,9 @@ pub fn fill(pattern: &str, args: &[&str]) -> String {
                 (Some(n), Some("choice"), Some(choices)) => {
                     out.push_str(choice(choices, arg(n).parse::<f64>().unwrap_or(0.0)))
                 }
-                (Some(_), Some("select"), Some(cases)) => out.push_str(
-                    cases
-                        .rsplit_once("other {")
-                        .map_or("", |(_, rest)| rest.strip_suffix('}').unwrap_or(rest)),
-                ),
+                (Some(n), Some("select"), Some(cases)) => {
+                    out.push_str(&fill(select(cases, arg(n)), args))
+                }
                 _ => {
                     out.push('{');
                     out.push_str(&body);
@@ -963,6 +961,101 @@ pub fn fill(pattern: &str, args: &[&str]) -> String {
         } else {
             out.push(c[i]);
             i += 1;
+        }
+    }
+    out
+}
+
+/// SelectFormat: `key {message} key {message} ...`; the message whose key is `value`, else `other`'s.
+fn select<'a>(cases: &'a str, value: &str) -> &'a str {
+    let (mut rest, mut other) = (cases, "");
+    while let Some(open) = rest.find('{') {
+        let key = rest[..open].trim();
+        let mut depth = 0;
+        let Some(close) = rest[open..].char_indices().find_map(|(at, ch)| {
+            depth += match ch {
+                '{' => 1,
+                '}' => -1,
+                _ => 0,
+            };
+            (depth == 0).then_some(open + at)
+        }) else {
+            break;
+        };
+        let message = &rest[open + 1..close];
+        if key == value {
+            return message;
+        }
+        if key == "other" {
+            other = message;
+        }
+        rest = &rest[close + 1..];
+    }
+    other
+}
+
+/// JadeLanguages.getNameClass: the first of the language's `jade.metadata` `nameClasses` whose pattern matches the whole
+/// name, else `other`. The metadata the game's language stack gives is the selected language's own (its `lang`) or the
+/// en_us fallback's, which has none, so Java's `lang` check changes nothing here.
+pub fn name_class(h: &dyn ClientHost, name: &str) -> String {
+    thread_local! {
+        static CLASSES: RefCell<(String, Vec<(String, regex::Regex)>)> = RefCell::new((String::new(), Vec::new()));
+    }
+    let meta = h.translate("jade.metadata").unwrap_or_default();
+    CLASSES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != meta {
+            *c = (meta.clone(), name_classes(&meta));
+        }
+        c.1.iter()
+            .find(|(_, re)| re.is_match(name))
+            .map_or_else(|| "other".to_owned(), |(k, _)| k.clone())
+    })
+}
+
+/// The `nameClasses` object of a lenient (Gson) metadata string: `{lang:[fr_fr],nameClasses:{feminine:"..."}}`.
+pub(crate) fn name_classes(meta: &str) -> Vec<(String, regex::Regex)> {
+    let Some(at) = meta.find("nameClasses") else {
+        return Vec::new();
+    };
+    let Some(open) = meta[at..].find('{') else {
+        return Vec::new();
+    };
+    let mut c = meta[at + open + 1..].chars().peekable();
+    let mut out = Vec::new();
+    loop {
+        while c.next_if(|ch| ch.is_whitespace() || *ch == ',').is_some() {}
+        if matches!(c.peek(), None | Some('}')) {
+            break;
+        }
+        let quoted_key = c.next_if(|ch| matches!(ch, '"' | '\'')).is_some();
+        let key: String = std::iter::from_fn(|| c.next_if(|ch| !matches!(ch, ':' | '"' | '\''))).collect();
+        if quoted_key {
+            c.next();
+        }
+        while c.next_if(|ch| ch.is_whitespace() || *ch == ':').is_some() {}
+        let Some(quote) = c.next_if(|ch| matches!(ch, '"' | '\'')) else {
+            break;
+        };
+        let mut pattern = String::new();
+        while let Some(ch) = c.next() {
+            match ch {
+                '\\' => {
+                    if let Some(e) = c.next() {
+                        pattern.push(match e {
+                            'n' => '\n',
+                            't' => '\t',
+                            e => e,
+                        });
+                    }
+                }
+                ch if ch == quote => break,
+                ch => pattern.push(ch),
+            }
+        }
+        // Pattern.matcher(name).matches(): the whole name.
+        if let Ok(re) = regex::Regex::new(&format!("^(?:{pattern})$")) {
+            out.push((key.trim().to_owned(), re));
         }
     }
     out
@@ -1212,4 +1305,39 @@ pub(crate) fn sort_order(host: &dyn Host, uid: &str) -> Option<i32> {
         .collect();
     write_json(host, "sort-order.json", &JsonObject(obj));
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_takes_the_named_case_and_fills_it() {
+        let p = "{0} {1,select,feminine {ouverte} other {ouvert}}";
+        assert_eq!(fill(p, &["Porte", "feminine"]), "Porte ouverte");
+        assert_eq!(fill(p, &["Coffre", "other"]), "Coffre ouvert");
+        assert_eq!(fill(p, &["Coffre", "neuter"]), "Coffre ouvert");
+        assert_eq!(fill("{1,select,a {x {0}} other {y}}", &["n", "a"]), "x n");
+    }
+
+    #[test]
+    fn french_name_classes_match_java() {
+        // The jar's own fr_fr metadata, as the game's language gives it.
+        let fr: Value = serde_json::from_str(include_str!("../assets/jade/lang/fr_fr.json")).unwrap();
+        let meta = fr["jade.metadata"].as_str().unwrap();
+        let classes = name_classes(meta);
+        assert_eq!(classes.len(), 1);
+        let class = |n: &str| {
+            classes
+                .iter()
+                .find(|(_, re)| re.is_match(n))
+                .map_or("other", |(k, _)| k.as_str())
+        };
+        assert_eq!(class("Porte en chêne"), "feminine");
+        assert_eq!(class("Lanterne"), "feminine");
+        assert_eq!(class("Coffre"), "other");
+        assert_eq!(class("Bloc de pierre"), "other");
+        assert!(name_classes("{lang:[en_us],nameClasses:{}}").is_empty());
+        assert!(name_classes("{lang:[ja_jp],tokens:{colon:'[:：]'}}").is_empty());
+    }
 }

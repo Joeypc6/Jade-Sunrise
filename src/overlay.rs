@@ -9,7 +9,7 @@
 //! few times a second while the player looks.
 use crate::api::{self, El, Line, TR_CLOSE, TR_OPEN, TR_SEP, Target};
 use crate::gfx::{self, Gfx};
-use crate::opts::{self, fill, num, on, opt, plain, tr, trf, trim2};
+use crate::opts::{self, fill, name_class, num, on, opt, plain, tr, trf, trim2};
 use crate::theme;
 use mod_api::prelude::*;
 use mod_api::*;
@@ -1244,7 +1244,8 @@ fn access_title(
     if !access(h, "access_block") {
         return title;
     }
-    let mut wrap = |pattern: &str| title = fill(pattern, &[&title]);
+    let class = name_class(h, &title);
+    let mut wrap = |pattern: &str| title = fill(pattern, &[&title, &class]);
     let p = |k: &str| prop(state, k);
     let yes = |k: &str| p(k).as_deref() == Some("true");
     if p("open").is_some() && block != "minecraft:barrel" {
@@ -1358,6 +1359,12 @@ fn info_lines(
         }
     }
     let (coords, distance) = (on(h, "coordinates"), on(h, "distance"));
+    // Each provider's lines at its priority (DistanceProvider -4600, BlockStatesProvider -4500, BlockPropertiesProvider
+    // 0, RegistryNameProvider -9900), or the one `config/jade/sort-order.json` gives.
+    let tag = |lines: &mut Vec<Line>, from: usize, uid: &str, default: i32| {
+        api::tag_lines(lines, from, api::priority_of(h, Some(uid), default))
+    };
+    let at = lines.len();
     if coords || distance {
         let (at, d) = match seen {
             Seen::Block { pos, dist, .. } => (*pos, *dist),
@@ -1395,6 +1402,7 @@ fn info_lines(
             lines.push(Line::text(trf(h, "jade.distance2", "Distance: %s", &[&d])));
         }
     }
+    tag(lines, at, "jade:distance", -4600);
     let show_id = match opt(h, "registry_name").as_str() {
         "advanced" => h.gui_options().advanced_item_tooltips,
         "false" => false,
@@ -1418,12 +1426,15 @@ fn info_lines(
                     .unwrap_or_else(|| block.clone())
             };
             if on(h, "block_states") {
+                let at = lines.len();
                 let mut ps = props(&state);
                 ps.sort();
                 for (k, v) in ps {
                     lines.push(Line::text(format!("§7{k}: §f{v}")));
                 }
+                tag(lines, at, "jade:block_states", -4500);
             }
+            let at = lines.len();
             if on(h, "block_properties") {
                 // BlockPropertiesProvider.
                 let f = crate::facts::fact(h, block).unwrap_or_default();
@@ -1480,6 +1491,8 @@ fn info_lines(
                     )));
                 }
             }
+            tag(lines, at, "jade:block_properties", 0);
+            let at = lines.len();
             if show_id {
                 lines.push(Line::text(format!("§8{block}")));
                 if on(h, "registry_special") {
@@ -1526,8 +1539,10 @@ fn info_lines(
                     }
                 }
             }
+            tag(lines, at, "jade:registry_name", -9900);
         }
         Seen::Entity { .. } => {
+            let at = lines.len();
             if show_id && let Some(kind) = kind {
                 lines.push(Line::text(format!("§8{kind}")));
                 if on(h, "registry_special") {
@@ -1536,6 +1551,7 @@ fn info_lines(
                     }
                 }
             }
+            tag(lines, at, "jade:registry_name", -9900);
         }
     }
 }
@@ -1627,12 +1643,14 @@ fn apply_directives(
         row == 1 || !l.els.is_empty()
     });
     if let Some(El::Text(title)) = lines.first_mut().and_then(|l| l.els.first_mut()) {
+        // AccessibilityPlugin.replaceTitle: the name class of the name before any pattern.
+        let class = name_class(h, title.strip_prefix("§f").unwrap_or(title.as_str()));
         for pattern in &titles {
             let now = title
                 .strip_prefix("§f")
                 .unwrap_or(title.as_str())
                 .to_owned();
-            *title = format!("§f{}", fill(pattern, &[&now]));
+            *title = format!("§f{}", fill(pattern, &[&now, &class]));
         }
     }
     // EntityHealthAndArmorProvider.Client: both on one line only when both are numbers.
