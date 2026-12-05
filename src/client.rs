@@ -274,14 +274,17 @@ fn request(h: &mut dyn ClientHost) {
             .as_ref()
             .is_none_or(|(k, at)| *k != key || at.elapsed().as_millis() >= 250)
     });
-    if due
-        && h.send_payload_to_server(
+    if due {
+        let sent = h.send_payload_to_server(
             &PayloadId(NET_REQUEST.into()),
             PayloadBytes(msg.into_bytes()),
-        )
-        .is_ok()
-    {
-        with(|c| c.asked = Some((key, Instant::now())));
+        );
+        // An optional channel the server lacks answers UnsupportedPeer: a server without Jade.
+        let unsupported = matches!(&sent, Err(e) if format!("{e:?}").contains("Unsupported"));
+        with(|c| c.no_server_jade = unsupported);
+        if sent.is_ok() {
+            with(|c| c.asked = Some((key, Instant::now())));
+        }
     }
 }
 

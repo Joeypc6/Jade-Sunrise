@@ -70,6 +70,9 @@ pub struct Client {
     pub block_pick: Option<([i32; 3], String)>,
     pub entity_data: Option<EntityData>,
     pub asked: Option<(String, Instant)>,
+    /// The server has no `jade:request` channel (a server without Jade): entities are described from what this
+    /// client reads itself.
+    pub no_server_jade: bool,
     /// Show Overlay toggled off; Toggle Fluid on.
     pub hidden: bool,
     pub liquids: bool,
@@ -258,6 +261,28 @@ pub fn prop(state: &str, key: &str) -> Option<String> {
         .into_iter()
         .find(|(k, _)| k == key)
         .map(|(_, v)| v)
+}
+
+/// What this client knows of a tracked entity without Jade on the server: its type (`Entity.getType`), its name
+/// (`Entity.getName`, from the synced custom name) and its pick result for the icon. Its health and other synced
+/// data stay with the server (sunrise-org/sunrise#5498, #5321).
+fn client_entity(h: &dyn ClientHost, id: u32) -> Option<EntityData> {
+    let e = h.entity(id)?;
+    let kind = e.kind(h)?.id(h)?.to_string();
+    let name = e.custom_name(h).ok().flatten().and_then(|_| e.name(h)).unwrap_or_default();
+    let (icon, icon_components) = entity_pick(h, id).map_or((String::new(), None), |(i, c)| (i, c));
+    Some(EntityData {
+        id,
+        kind,
+        name,
+        icon,
+        icon_components,
+        lines: Vec::new(),
+        picked: false,
+        projectile: false,
+        dist: 0.0,
+        at: Instant::now(),
+    })
 }
 
 /// The item and components `Entity.getPickResult` gives for a tracked entity, read on the client.
@@ -1884,8 +1909,14 @@ pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
             }
         }
         Seen::Entity { id, .. } => {
-            let data = with(|c| c.entity_data.clone())
-                .filter(|d| d.id == *id && d.at.elapsed().as_millis() < 2000)?;
+            let data = match with(|c| c.entity_data.clone())
+                .filter(|d| d.id == *id && d.at.elapsed().as_millis() < 2000)
+            {
+                Some(d) => d,
+                // A server without Jade: the entity's type, name and pick result, read on this client.
+                None if with(|c| c.no_server_jade) => client_entity(h, *id)?,
+                None => return None,
+            };
             if skip_entity(h, &data)
                 || ignored_entity(h, &data.kind)
                 || (!on(h, "display_bosses")

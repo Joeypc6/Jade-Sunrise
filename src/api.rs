@@ -997,7 +997,7 @@ mod tests {
         add_cb(&mut list, 0, a as ItemModName, |f| *f as usize);
         let p: Vec<i32> = list.iter().map(|(p, _)| *p).collect();
         assert_eq!(p, [-1, 5, 5]);
-        assert_eq!(list[1].1 as usize, a as usize);
+        assert_eq!(list[1].1 as usize, a as ItemModName as usize);
     }
 
     #[test]
