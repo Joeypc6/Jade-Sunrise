@@ -1016,3 +1016,18 @@ pub fn cycle_style(h: &dyn ClientHost, back: bool) {
         },
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_theme_title_colour() {
+        let t = Theme::parse(
+            "jadetest:redtitle",
+            br##"{"version":200,"tooltipStyle":{"sprite":"jade:waila","tooltip":true},"text":{"colors":{"title":"#FF2020"}}}"##,
+        )
+        .expect("theme parses");
+        assert_eq!(t.title_code, "§#FF2020");
+    }
+}

@@ -1,6 +1,6 @@
 # Jade for Sunrise
 
-**Sunrise Dev 814d486 alpha.** See the [project page](https://joeypc6.github.io/Jade-Sunrise/) for compatibility. In-game overlay verification on this Dev build is pending.
+**Sunrise Dev 814d486.** See the [project page](https://joeypc6.github.io/Jade-Sunrise/) for compatibility. Parity with Jade 26.3.5: 91% (43 of 47 rows, each checked in game; see [PARITY.md](PARITY.md)).
 
 
 <p align="center"><img src="docs/images/icon.png" alt="Jade" width="128"></p>

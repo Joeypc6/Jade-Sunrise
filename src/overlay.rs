@@ -52,10 +52,36 @@ pub struct EntityData {
     pub at: Instant,
 }
 
+/// OverlayRenderer.animation (TooltipAnimation), lingerTooltip and disappearTicks.
+#[derive(Default)]
+pub struct Anim {
+    /// TooltipAnimation.showHideAlpha.
+    pub show_hide: f32,
+    /// TooltipAnimation.rect (a width of 0: none yet), startRect, startTime, and the expectedRect last seen.
+    pub rect: [f32; 4],
+    pub start_rect: [f32; 4],
+    pub start: Option<Instant>,
+    pub expected: [f32; 4],
+    /// OverlayRenderer.lingerTooltip: the last box, drawn while it fades out or for the Disappearing Delay.
+    pub linger: Option<BuiltBox>,
+    pub disappear: f32,
+    pub frame_at: Option<Instant>,
+}
+
+impl Anim {
+    /// Nothing shown any more: the next box starts from nothing.
+    fn reset(&mut self) {
+        self.show_hide = 0.0;
+        self.rect[2] = 0.0;
+        self.linger = None;
+        self.disappear = 0.0;
+    }
+}
+
 #[derive(Default)]
 pub struct Client {
-    pub fade: f32,
-    pub fade_at: Option<Instant>,
+    /// OverlayRenderer's TooltipAnimation and linger state.
+    pub anim: Anim,
     /// The overlay was drawn last frame (Boss Bar Overlap: Hide Boss Bar).
     pub showing: bool,
     /// `/jadec pin`: this target stays on the box.
@@ -269,7 +295,12 @@ pub fn prop(state: &str, key: &str) -> Option<String> {
 fn client_entity(h: &dyn ClientHost, id: u32) -> Option<EntityData> {
     let e = h.entity(id)?;
     let kind = e.kind(h)?.id(h)?.to_string();
-    let name = e.custom_name(h).ok().flatten().and_then(|_| e.name(h)).unwrap_or_default();
+    let name = e
+        .custom_name(h)
+        .ok()
+        .flatten()
+        .and_then(|_| e.name(h))
+        .unwrap_or_default();
     let (icon, icon_components) = entity_pick(h, id).map_or((String::new(), None), |(i, c)| (i, c));
     Some(EntityData {
         id,
@@ -1586,6 +1617,15 @@ fn block_icon_components(h: &dyn ClientHost, pos: [i32; 3], block: &str) -> Opti
 }
 
 /// What a server line says about the box rather than in it: the icon, the title's pattern and the mob's stats.
+/// The title line's first element past its priority tag (`api::tag_lines` puts it in front until the sort).
+fn title_el(lines: &mut [Line]) -> Option<&mut El> {
+    lines
+        .first_mut()?
+        .els
+        .iter_mut()
+        .find(|e| !matches!(e, El::Priority(_)))
+}
+
 fn apply_directives(
     h: &dyn ClientHost,
     lines: &mut Vec<Line>,
@@ -1642,7 +1682,7 @@ fn apply_directives(
         row += 1;
         row == 1 || !l.els.is_empty()
     });
-    if let Some(El::Text(title)) = lines.first_mut().and_then(|l| l.els.first_mut()) {
+    if let Some(El::Text(title)) = title_el(lines) {
         // AccessibilityPlugin.replaceTitle: the name class of the name before any pattern.
         let class = name_class(h, title.strip_prefix("§f").unwrap_or(title.as_str()));
         for pattern in &titles {
@@ -1736,7 +1776,11 @@ pub struct BuiltBox {
 pub(crate) fn target_of(seen: &Seen) -> Target {
     match seen {
         Seen::Block {
-            pos, block, state, hit, ..
+            pos,
+            block,
+            state,
+            hit,
+            ..
         } => Target::Block {
             pos: *pos,
             block: block.clone(),
@@ -1745,8 +1789,13 @@ pub(crate) fn target_of(seen: &Seen) -> Target {
         },
         Seen::Entity { id, .. } => Target::Entity {
             id: *id,
-            kind: with(|c| c.entity_data.as_ref().filter(|d| d.id == *id).map(|d| d.kind.clone()))
-                .unwrap_or_default(),
+            kind: with(|c| {
+                c.entity_data
+                    .as_ref()
+                    .filter(|d| d.id == *id)
+                    .map(|d| d.kind.clone())
+            })
+            .unwrap_or_default(),
         },
     }
 }
@@ -1882,7 +1931,10 @@ pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
                 // A block shown as another (camouflage or a ray-trace callback): the shown block's own item, as Java
                 // picks from the accessor's replaced state; the picks at the position are the real block's.
                 None if block != real => {
-                    let ns = block.split_once(':').map_or("minecraft", |(n, _)| n).to_owned();
+                    let ns = block
+                        .split_once(':')
+                        .map_or("minecraft", |(n, _)| n)
+                        .to_owned();
                     (block_item(h, block), None, block_name(h, block), ns, None)
                 }
                 None => {
@@ -2110,10 +2162,11 @@ pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
     );
     // IThemeHelper.title: the title in the theme's colour.
     if on(h, "object_name")
-        && let Some(El::Text(text)) = lines.first_mut().and_then(|l| l.els.first_mut())
+        && let Some(El::Text(text)) = title_el(&mut lines)
         && let Some(rest) = text.strip_prefix("§f")
     {
-        *text = format!("{}{rest}", theme.title_code);
+        // DisplayHelper.stripColor: the name's own colours give way to the theme's.
+        *text = format!("{}{}", theme.title_code, crate::opts::plain(rest));
     }
     // Display Mode Lite: the name and the mod only, the rest while Show Details is held.
     let mut sneaky = false;
@@ -2399,7 +2452,16 @@ fn draw_el(
                 }
             }
         }
-        El::Small(t) => g.text_scaled(&look.map(t), [x, y], 0.75, look.base, look.shadow),
+        // TextElementImpl.textLeft: right to left, x moves by the element's width less the unscaled text width.
+        El::Small(t) => {
+            let x = if crate::opts::rtl(h) {
+                let w = gfx::width(h, t);
+                x + (w * 0.75).round() - w
+            } else {
+                x
+            };
+            g.text_scaled(&look.map(t), [x, y], 0.75, look.base, look.shadow)
+        }
         // ArmorElement: armour icons (or the number past Max Armors for Render).
         El::Armor(a) => {
             if *a > num(h, "armor_max") as f32 {
@@ -2428,6 +2490,12 @@ fn draw_el(
         // HarvestToolProvider's tick or cross: three quarters, over the last tool's corner.
         El::Mark(t) => {
             let (mx, my) = (x - 3.0, y - (h_line / 2.0).floor() + 3.0);
+            // HarvestToolProvider sizes the mark 0 wide, so right to left it moves left by its whole text width.
+            let mx = if crate::opts::rtl(h) {
+                mx - gfx::width(h, t)
+            } else {
+                mx
+            };
             g.text_scaled(&look.map(t), [mx, my], 0.75, look.base, look.shadow);
         }
         El::Energy => {
@@ -2623,13 +2691,90 @@ pub fn box_rect(h: &dyn ClientHost, size: [f32; 2], b: &BuiltBox, adjusting: boo
     place(h, size, b, theme.padding(), adjusting, &theme).rect
 }
 
+/// BoxElementImpl.updateRect and chase: the alpha to draw with and the rectangle now.
+fn update_rect(a: &mut Anim, expected: [f32; 4], animation: bool) -> (f32, [f32; 4]) {
+    // WailaTickHandler: a box of another size or place starts a new chase from where the drawn one is.
+    if expected != a.expected {
+        a.start_rect = a.rect;
+        a.start = Some(Instant::now());
+        a.expected = expected;
+    }
+    if a.rect[2] == 0.0 {
+        a.rect = expected;
+        return (a.show_hide, a.rect);
+    }
+    // startTime -1 (no chase): the progress is past the end.
+    let progress = a
+        .start
+        .map_or(f32::MAX, |t| t.elapsed().as_secs_f32() * 1000.0 / 75.0);
+    let alpha = a.show_hide.min(progress.max(0.55));
+    for i in 0..4 {
+        if !animation {
+            a.rect[i] = expected[i];
+            continue;
+        }
+        if expected[i] == a.rect[i] {
+            continue;
+        }
+        if progress >= 1.0 {
+            a.start = None;
+            a.rect[i] = expected[i];
+        } else {
+            a.rect[i] = a.start_rect[i] + progress * (expected[i] - a.start_rect[i]);
+        }
+    }
+    (alpha, a.rect)
+}
+
+/// OverlayRenderer.renderOverlay's show/hide: the box to draw this frame (`built`, or the last one while it lingers or
+/// fades out), with TooltipAnimation.showHideAlpha moved by 0.6 a tick (Overlay Animation), or None.
+fn show_hide(h: &dyn ClientHost, built: Option<BuiltBox>, show: bool) -> Option<BuiltBox> {
+    let animation = on(h, "animation");
+    let delay = num(h, "disappearing_delay") as f32;
+    with(|c| {
+        let a = &mut c.anim;
+        let now = Instant::now();
+        let delta = a
+            .frame_at
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f32() * 20.0);
+        a.frame_at = Some(now);
+        let mut show = show && built.is_some();
+        let mut root = built.clone();
+        if root.is_none() && a.linger.is_some() {
+            a.disappear += delta;
+            if a.disappear < delay {
+                root = a.linger.clone();
+                show = true;
+            }
+        } else {
+            a.disappear = 0.0;
+        }
+        if built.is_some() {
+            a.linger = built;
+        }
+        if animation && a.linger.is_some() {
+            root = a.linger.clone();
+            a.show_hide = (a.show_hide + if show { 0.6 } else { -0.6 } * delta).clamp(0.0, 1.0);
+        } else {
+            a.show_hide = if show { 1.0 } else { 0.0 };
+        }
+        let root = root?;
+        if a.show_hide < 0.1 {
+            a.linger = None;
+            a.rect[2] = 0.0;
+            return None;
+        }
+        Some(root)
+    })
+}
+
 /// The box: the theme's frame round the icon column and the lines. Its rectangle on the screen.
 pub fn draw_box(
     d: &mut dyn DrawContext,
     h: &dyn ClientHost,
     b: &BuiltBox,
     adjusting: bool,
-    fade_in: bool,
+    animated: bool,
 ) -> [f32; 4] {
     let theme = theme::current(h);
     let look = theme.text_look();
@@ -2639,26 +2784,31 @@ pub fn draw_box(
     let icon_pos = opt(h, "display_item");
     let inline = icon_pos == "inline";
     let icon = b.icon.as_ref().filter(|_| icon_pos != "hide");
-    // Overlay Animation: fades in over a tenth of a second.
-    let alpha_fade = if fade_in && on(h, "animation") {
-        with(|c| {
-            let now = Instant::now();
-            let dt = c
-                .fade_at
-                .map_or(0.0, |t| now.duration_since(t).as_secs_f32());
-            c.fade_at = Some(now);
-            c.fade = (c.fade + dt / 0.1).min(1.0);
-            c.fade
-        })
+    // BoxElementImpl.updateRect: the drawn rectangle chases the expected one over 75 ms, and the box's alpha.
+    let (alpha_fade, frame, x, y) = if animated {
+        let (a, r) = with(|c| update_rect(&mut c.anim, p.rect, on(h, "animation")));
+        let [px, py] = p.pivot;
+        let frame = [
+            px + (r[0] - px) / p.scale,
+            py + (r[1] - py) / p.scale,
+            r[2] / p.scale,
+            r[3] / p.scale,
+        ];
+        (
+            a,
+            frame,
+            x + frame[0] - p.frame[0],
+            y + frame[1] - p.frame[1],
+        )
     } else {
-        1.0
+        (1.0, p.frame, x, y)
     };
     let mut g = Gfx::new(d, h);
     g.pivot = p.pivot;
     g.scale = p.scale;
     g.alpha = alpha_fade;
     let alpha = (num(h, "overlay_alpha") / 100.0).clamp(0.0, 1.0) as f32;
-    theme::draw_background(&mut g, &theme, p.frame, icon.is_some(), alpha);
+    theme::draw_background(&mut g, &theme, frame, icon.is_some(), alpha);
     if let Some(icon) = icon {
         let (at, isize) = if inline {
             ([x, y], 9.0)
@@ -2711,7 +2861,7 @@ pub fn draw_box(
         theme::draw_progress(
             &mut g,
             &theme,
-            p.frame,
+            frame,
             progress,
             failed,
             progress_alpha * alpha,
@@ -2719,7 +2869,7 @@ pub fn draw_box(
     }
     if b.sneaky {
         let ticks = STARTED.with(|t| t.elapsed().as_secs_f32()) * 20.0;
-        theme.draw_sneaky(&mut g, p.frame, ticks, 1.0);
+        theme.draw_sneaky(&mut g, frame, ticks, 1.0);
     }
     p.rect
 }
@@ -2735,18 +2885,25 @@ pub fn draw_layer(h: &dyn ClientHost, d: &mut dyn DrawContext) {
     });
     let previewing = crate::config_ui::wants_box();
     // Hide from GUIs (a config screen with the preview shows it over itself), the player list, Show Overlay off.
-    let screen_hides = !previewing && !h.playing() && on(h, "hide_from_guis") && !crate::config_ui::pinned();
+    let screen_hides =
+        !previewing && !h.playing() && on(h, "hide_from_guis") && !crate::config_ui::pinned();
     let list_hides = on(h, "hide_from_tab_list") && crate::keys::player_list_down(h);
-    if !h.on(opts::ID)
-        || h.local_player().is_none()
-        || screen_hides
-        || list_hides
-        || with(|c| c.hidden)
-    {
+    let hidden = with(|c| c.hidden);
+    if !h.on(opts::ID) || h.local_player().is_none() || screen_hides || list_hides || hidden {
         with(|c| {
             c.seen = None;
             c.active = false;
         });
+        // Show Overlay off (shouldShow false): the last box fades out. Hidden by a screen or the player list
+        // (shouldShowImmediately false): gone at once.
+        let only_toggled =
+            hidden && h.on(opts::ID) && h.local_player().is_some() && !screen_hides && !list_hides;
+        let last = with(|c| c.anim.linger.clone());
+        if only_toggled && let Some(b) = show_hide(h, last, false) {
+            draw_box(d, h, &b, false, true);
+        } else {
+            with(|c| c.anim.reset());
+        }
         return;
     }
     // JadeClient.inPowderSnowTime: the player's feet in powder snow.
@@ -2817,12 +2974,18 @@ pub fn draw_layer(h: &dyn ClientHost, d: &mut dyn DrawContext) {
     let Some(seen) = seen else {
         with(|c| {
             c.progress_alpha = 0.0;
-            c.fade = 0.0;
             c.lookup = None;
         });
+        // Nothing looked at: the last box for the Disappearing Delay, then fading out.
+        if let Some(b) = show_hide(h, None, true) {
+            draw_box(d, h, &b, false, true);
+        }
         return;
     };
-    let Some(built) = build(h, &seen) else { return };
+    let Some(built) = build(h, &seen) else {
+        with(|c| c.anim.reset());
+        return;
+    };
     with(|c| c.showing = true);
     if previewing {
         with(|c| c.built = Some(built));
@@ -2843,8 +3006,13 @@ pub fn draw_layer(h: &dyn ClientHost, d: &mut dyn DrawContext) {
         }
     }
     // JadeBeforeRenderCallback / JadeAfterRenderCallback around the box.
-    let render_cbs = api::callbacks(|c| (!c.before_render.is_empty() || !c.after_render.is_empty())
-        .then(|| (c.before_render.clone(), c.after_render.clone())));
+    let render_cbs = api::callbacks(|c| {
+        (!c.before_render.is_empty() || !c.after_render.is_empty())
+            .then(|| (c.before_render.clone(), c.after_render.clone()))
+    });
+    let Some(built) = show_hide(h, Some(built), true) else {
+        return;
+    };
     let Some((before, after)) = render_cbs else {
         draw_box(d, h, &built, false, true);
         return;

@@ -324,7 +324,12 @@ fn default_of(key: &str) -> Option<String> {
             .iter()
             .find(|(k, _, _)| *k == key)
             .map(|(_, _, d)| d.to_string())
-            .or_else(|| r.typed.iter().find(|t| t.key == key).map(|t| t.default.clone()))
+            .or_else(|| {
+                r.typed
+                    .iter()
+                    .find(|t| t.key == key)
+                    .map(|t| t.default.clone())
+            })
     })
 }
 
@@ -1075,6 +1080,34 @@ pub fn name_class(h: &dyn ClientHost, name: &str) -> String {
     })
 }
 
+/// JadeLanguages.isRTL: the `rtl` flag of the language's `jade.metadata`, when its `lang` list names the applied
+/// language (any language pack can ship the metadata). Text elements then sit at the right of their width.
+pub fn rtl(h: &dyn ClientHost) -> bool {
+    let Some(meta) = h.translate("jade.metadata") else {
+        return false;
+    };
+    let lang = h.client_session().client_language();
+    metadata_rtl(&meta, lang.as_deref().unwrap_or("en_us"))
+}
+
+/// `rtl` and `lang` of a lenient (Gson) metadata string: `{lang:[ar_sa],rtl:true}`.
+pub(crate) fn metadata_rtl(meta: &str, lang: &str) -> bool {
+    thread_local! {
+        static RES: (regex::Regex, regex::Regex) = (
+            regex::Regex::new(r#"["']?\brtl["']?\s*:\s*["']?true\b"#).expect("rtl pattern"),
+            regex::Regex::new(r#"["']?\blang["']?\s*:\s*\[([^\]]*)\]"#).expect("lang pattern"),
+        );
+    }
+    RES.with(|(rtl, langs)| {
+        rtl.is_match(meta)
+            && langs.captures(meta).is_some_and(|c| {
+                c[1].split(',')
+                    .map(|l| l.trim().trim_matches(|ch| ch == '"' || ch == '\''))
+                    .any(|l| l.eq_ignore_ascii_case(lang))
+            })
+    })
+}
+
 /// The `nameClasses` object of a lenient (Gson) metadata string: `{lang:[fr_fr],nameClasses:{feminine:"..."}}`.
 pub(crate) fn name_classes(meta: &str) -> Vec<(String, regex::Regex)> {
     let Some(at) = meta.find("nameClasses") else {
@@ -1091,7 +1124,8 @@ pub(crate) fn name_classes(meta: &str) -> Vec<(String, regex::Regex)> {
             break;
         }
         let quoted_key = c.next_if(|ch| matches!(ch, '"' | '\'')).is_some();
-        let key: String = std::iter::from_fn(|| c.next_if(|ch| !matches!(ch, ':' | '"' | '\''))).collect();
+        let key: String =
+            std::iter::from_fn(|| c.next_if(|ch| !matches!(ch, ':' | '"' | '\''))).collect();
         if quoted_key {
             c.next();
         }
@@ -1371,6 +1405,19 @@ pub(crate) fn sort_order(host: &dyn Host, uid: &str) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rtl_only_for_the_listed_language() {
+        let meta = r#"{"lang":["ar_sa","he_il"],"rtl":true}"#;
+        assert!(metadata_rtl(meta, "ar_sa"));
+        assert!(!metadata_rtl(meta, "en_us"));
+        assert!(!metadata_rtl(
+            r#"{"lang":["fr_fr"],"nameClasses":{"feminine":"x"}}"#,
+            "fr_fr"
+        ));
+        assert!(metadata_rtl("{lang:[en_us],rtl:true}", "en_us"));
+    }
+
     use super::*;
 
     #[test]
@@ -1385,7 +1432,8 @@ mod tests {
     #[test]
     fn french_name_classes_match_java() {
         // The jar's own fr_fr metadata, as the game's language gives it.
-        let fr: Value = serde_json::from_str(include_str!("../assets/jade/lang/fr_fr.json")).unwrap();
+        let fr: Value =
+            serde_json::from_str(include_str!("../assets/jade/lang/fr_fr.json")).unwrap();
         let meta = fr["jade.metadata"].as_str().unwrap();
         let classes = name_classes(meta);
         assert_eq!(classes.len(), 1);
