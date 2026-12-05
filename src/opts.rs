@@ -1186,3 +1186,30 @@ pub fn tick_duration(ticks: i64) -> String {
         format!("{}:{:02}", s / 60, s % 60)
     }
 }
+
+/// `config/jade/sort-order.json` (PriorityStore.configurable("jade/sort-order")): a provider uid's priority as the
+/// player set it, or None for its default. Every uid asked about is written to the file, empty, as Jade does.
+static SORT_ORDER: Mutex<Option<BTreeMap<String, Option<i32>>>> = Mutex::new(None);
+
+pub(crate) fn sort_order(host: &dyn Host, uid: &str) -> Option<i32> {
+    let mut g = SORT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(|| {
+        read_json(host, "sort-order.json")
+            .map(|m| {
+                m.0.into_iter()
+                    .map(|(k, v)| (k, v.as_i64().and_then(|n| i32::try_from(n).ok())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if let Some(v) = map.get(uid) {
+        return *v;
+    }
+    map.insert(uid.to_owned(), None);
+    let obj: serde_json::Map<String, Value> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.map_or(Value::Null, Value::from)))
+        .collect();
+    write_json(host, "sort-order.json", &JsonObject(obj));
+    None
+}

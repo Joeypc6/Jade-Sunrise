@@ -40,6 +40,13 @@ pub enum El {
         small: bool,
         components: Compound,
     },
+    /// An item's icon with text drawn where its count would be (ItemView.amountText), e.g. a campfire's cook time;
+    /// [`tr`] markers in the text are resolved on the client.
+    ItemText {
+        id: String,
+        text: String,
+        components: Option<Compound>,
+    },
     /// The progress arrow (JadeUI.progressArrow), 0 to 1.
     Arrow(f32),
     /// A progress bar (energy, ProgressView), 0 to 1, its colour `0xRRGGBB` and the text on it.
@@ -83,6 +90,10 @@ pub enum El {
         absorb: f32,
         armor: f32,
     },
+    /// Not drawn: the priority of the provider that wrote this line (IJadeProvider.getDefaultPriority, TooltipPosition
+    /// HEAD -10000, BODY 0, TAIL 10000). The box orders its lines by it as Jade orders its providers; a line without
+    /// one is 0. Providers registered with a priority get it on their lines; Jade's own providers carry Java's.
+    Priority(i32),
     /// Not drawn: RegistryNameProvider.ForEntity special registry line (gated on `registry_name` + `registry_special`).
     SpecialId(String),
 }
@@ -237,6 +248,18 @@ pub fn encode(line: &Line) -> String {
                 Some(hex) => format!("{CMD}j {id} {count} {} {hex}", u8::from(*small)),
                 None => format!("{CMD}i {id} {count} {}", u8::from(*small)),
             },
+            El::ItemText {
+                id,
+                text,
+                components,
+            } => {
+                let hex = components
+                    .as_ref()
+                    .and_then(encode_components)
+                    .unwrap_or_else(|| "-".to_owned());
+                format!("{CMD}t {id} {hex} {}", clean(text))
+            }
+            El::Priority(p) => format!("{CMD}P {p}"),
             El::Arrow(f) => format!("{CMD}a {f}"),
             El::Bar { frac, color, text } => format!("{CMD}b {frac} {color} {}", clean(text)),
             El::Fluid(f) => format!("{CMD}f {}", clean(f)),
@@ -293,6 +316,22 @@ pub fn decode(s: &str) -> Line {
                         components,
                     }),
                     None => line.els.push(El::Item { id, count, small }),
+                }
+            }
+            Some("t") => {
+                let p: Vec<&str> = cmd.splitn(4, ' ').collect();
+                line.els.push(El::ItemText {
+                    id: p.get(1).copied().unwrap_or("minecraft:air").to_owned(),
+                    components: p
+                        .get(2)
+                        .filter(|h| **h != "-")
+                        .and_then(|hex| decode_components(hex)),
+                    text: p.get(3).copied().unwrap_or("").to_owned(),
+                });
+            }
+            Some("P") => {
+                if let Some(p) = w.get(1).and_then(|v| v.parse::<i32>().ok()) {
+                    line.els.push(El::Priority(p));
                 }
             }
             Some("a") => line.els.push(El::Arrow(f(1))),
@@ -446,10 +485,19 @@ pub type NameProvider = fn(&dyn ClientHost, &Target) -> Option<(String, String, 
 /// A recipe viewer's lookup (JEICompat): show the recipes (`uses` false) or the uses of an item. True when shown.
 pub type RecipeLookup = fn(&mut dyn ClientHost, &str, bool) -> bool;
 
+/// A registered provider: its function, priority (IJadeProvider.getDefaultPriority) and uid (IJadeProvider.getUid),
+/// the key `config/jade/sort-order.json` overrides its priority by.
+#[derive(Clone, Copy)]
+pub(crate) struct Prov<F> {
+    pub f: F,
+    pub priority: i32,
+    pub uid: Option<&'static str>,
+}
+
 pub(crate) struct Registry {
-    pub client: Vec<ClientProvider>,
-    pub server: Vec<ServerProvider>,
-    pub server_entity: Vec<ServerEntityProvider>,
+    pub client: Vec<Prov<ClientProvider>>,
+    pub server: Vec<Prov<ServerProvider>>,
+    pub server_entity: Vec<Prov<ServerEntityProvider>>,
     pub progress: Vec<ProgressProvider>,
     pub names: Vec<NameProvider>,
     /// key, label, default.
@@ -458,6 +506,10 @@ pub(crate) struct Registry {
     pub hidden: Vec<(&'static str, [bool; 3])>,
     pub mod_names: Vec<(&'static str, &'static str)>,
     pub lookup: Option<RecipeLookup>,
+    pub callbacks: Callbacks,
+    /// The harvest tool registry (ToolTypeRegistry): empty until first read, then Jade's own types first.
+    pub tool_types: Vec<ToolType>,
+    pub tools_generation: u32,
 }
 
 pub(crate) static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
@@ -470,6 +522,16 @@ pub(crate) static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     hidden: Vec::new(),
     mod_names: Vec::new(),
     lookup: None,
+    callbacks: Callbacks {
+        before_collect: Vec::new(),
+        collected: Vec::new(),
+        ray_trace: Vec::new(),
+        before_render: Vec::new(),
+        after_render: Vec::new(),
+        item_mod_name: Vec::new(),
+    },
+    tool_types: Vec::new(),
+    tools_generation: 0,
 });
 
 pub(crate) fn registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
@@ -483,19 +545,320 @@ fn add<T: Copy>(list: &mut Vec<T>, f: T, same: impl Fn(&T, &T) -> bool) {
     }
 }
 
-/// Adds a client provider (once; calling again does nothing).
+fn add_prov<F: Copy>(list: &mut Vec<Prov<F>>, f: F, priority: i32, uid: Option<&'static str>, addr: fn(&F) -> usize) {
+    if let Some(p) = list.iter_mut().find(|p| addr(&p.f) == addr(&f)) {
+        // Registering again with a priority or uid updates them (the default registration leaves them).
+        if uid.is_some() {
+            p.priority = priority;
+            p.uid = uid;
+        }
+        return;
+    }
+    list.push(Prov { f, priority, uid });
+}
+
+/// Adds a client provider (once; calling again does nothing) at TooltipPosition.BODY (priority 0).
 pub fn register_client(f: ClientProvider) {
-    registry(|r| add(&mut r.client, f, |a, b| *a as usize == *b as usize));
+    registry(|r| add_prov(&mut r.client, f, 0, None, |f| *f as usize));
 }
 
-/// Adds a server provider for blocks (once).
+/// Adds a server provider for blocks (once) at priority 0.
 pub fn register_server(f: ServerProvider) {
-    registry(|r| add(&mut r.server, f, |a, b| *a as usize == *b as usize));
+    registry(|r| add_prov(&mut r.server, f, 0, None, |f| *f as usize));
 }
 
-/// Adds a server provider for entities (once).
+/// Adds a server provider for entities (once) at priority 0.
 pub fn register_server_entity(f: ServerEntityProvider) {
-    registry(|r| add(&mut r.server_entity, f, |a, b| *a as usize == *b as usize));
+    registry(|r| add_prov(&mut r.server_entity, f, 0, None, |f| *f as usize));
+}
+
+/// TooltipPosition: where a provider's lines go. Lower comes first; Jade's own providers use the same scale
+/// (object name -10100, registry name -9900, health -8000, distance -4600, block states -4500, enchanting power
+/// -400, most lines 0, item/fluid/energy storage and progress 1000, harvest tool 8000, mod name 9999).
+pub mod position {
+    pub const HEAD: i32 = -10000;
+    pub const BODY: i32 = 0;
+    pub const TAIL: i32 = 10000;
+}
+
+/// `registerBlockComponent`/`registerEntityComponent` with the provider's uid and getDefaultPriority: a client
+/// provider whose lines are placed by `priority` among Jade's own and other mods' lines (equal priorities keep the
+/// order of registration, Jade's providers first). The uid (`ae2:grid_node_state`) is the key a player can override
+/// the priority with in `config/jade/sort-order.json`, as in Jade. Registering the same function again updates them.
+pub fn register_client_at(uid: &'static str, priority: i32, f: ClientProvider) {
+    registry(|r| add_prov(&mut r.client, f, priority, Some(uid), |f| *f as usize));
+}
+
+/// [`register_client_at`] for a server provider for blocks (IServerDataProvider<BlockAccessor> with its client
+/// half's priority): its lines carry the priority to the client.
+pub fn register_server_at(uid: &'static str, priority: i32, f: ServerProvider) {
+    registry(|r| add_prov(&mut r.server, f, priority, Some(uid), |f| *f as usize));
+}
+
+/// [`register_client_at`] for a server provider for entities.
+pub fn register_server_entity_at(uid: &'static str, priority: i32, f: ServerEntityProvider) {
+    registry(|r| add_prov(&mut r.server_entity, f, priority, Some(uid), |f| *f as usize));
+}
+
+/// Marks the lines `lines[from..]` as written by a provider of `priority` (Jade's own providers' lines, and other
+/// mods' through the registry).
+pub(crate) fn tag_lines(lines: &mut [Line], from: usize, priority: i32) {
+    if priority == 0 {
+        return;
+    }
+    for l in lines.iter_mut().skip(from) {
+        if !l.els.iter().any(|e| matches!(e, El::Priority(_))) {
+            l.els.insert(0, El::Priority(priority));
+        }
+    }
+}
+
+/// A line's priority (0 when it has none).
+pub(crate) fn line_priority(l: &Line) -> i32 {
+    l.els
+        .iter()
+        .find_map(|e| match e {
+            El::Priority(p) => Some(*p),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+/// Orders lines by priority, keeping the order of equal ones (Jade's PriorityStore sort), and drops the markers.
+pub(crate) fn sort_lines(lines: &mut Vec<Line>) {
+    if lines.iter().any(|l| line_priority(l) != 0) {
+        lines.sort_by_key(line_priority);
+    }
+    for l in lines.iter_mut() {
+        l.els.retain(|e| !matches!(e, El::Priority(_)));
+    }
+}
+
+/// A provider's priority as `config/jade/sort-order.json` may override it (PriorityStore.configurable).
+pub(crate) fn priority_of(host: &dyn Host, uid: Option<&str>, default: i32) -> i32 {
+    match uid {
+        Some(uid) => crate::opts::sort_order(host, uid).unwrap_or(default),
+        None => default,
+    }
+}
+
+// ---- Callbacks (IWailaClientRegistration.add...Callback), each with a priority, lowest first ----
+
+/// JadeBeforeTooltipCollectCallback: before Jade collects the box's lines; true stops it (no box this frame).
+pub type BeforeTooltipCollect = fn(&dyn ClientHost, &Target) -> bool;
+/// JadeTooltipCollectedCallback: the box's lines once collected and ordered, to change, add or remove.
+pub type TooltipCollected = fn(&dyn ClientHost, &Target, &mut Vec<Line>);
+/// JadeRayTraceCallback: what the box shows, given what the ray found (`current`, after earlier callbacks) and what
+/// it found first (`original`). Return what to show; None shows nothing.
+pub type RayTrace = fn(&dyn ClientHost, Option<Target>, Option<&Target>) -> Option<Target>;
+/// JadeBeforeRenderCallback: before the box is drawn at `rect` (GUI x, y, width, height); true skips drawing it.
+pub type BeforeRender = fn(&dyn ClientHost, &Target, [f32; 4], &mut dyn DrawContext) -> bool;
+/// JadeAfterRenderCallback: after the box is drawn at `rect`, to draw over it.
+pub type AfterRender = fn(&dyn ClientHost, &Target, [f32; 4], &mut dyn DrawContext);
+/// JadeItemModNameCallback: the mod name for an item (the item tooltip's mod name line and Jade's mod name), or None
+/// to leave it to the next callback and then to the item's namespace.
+pub type ItemModName = fn(&dyn ClientHost, &str) -> Option<String>;
+
+pub(crate) struct Callbacks {
+    pub before_collect: Vec<(i32, BeforeTooltipCollect)>,
+    pub collected: Vec<(i32, TooltipCollected)>,
+    pub ray_trace: Vec<(i32, RayTrace)>,
+    pub before_render: Vec<(i32, BeforeRender)>,
+    pub after_render: Vec<(i32, AfterRender)>,
+    pub item_mod_name: Vec<(i32, ItemModName)>,
+}
+
+fn add_cb<F: Copy>(list: &mut Vec<(i32, F)>, priority: i32, f: F, addr: fn(&F) -> usize) {
+    if list.iter().any(|(_, g)| addr(g) == addr(&f)) {
+        return;
+    }
+    // CallbackContainer: sorted by priority; equal ones in the order they came.
+    let at = list.partition_point(|(p, _)| *p <= priority);
+    list.insert(at, (priority, f));
+}
+
+/// addBeforeTooltipCollectCallback(priority, callback).
+pub fn add_before_tooltip_collect_callback(priority: i32, f: BeforeTooltipCollect) {
+    registry(|r| add_cb(&mut r.callbacks.before_collect, priority, f, |f| *f as usize));
+}
+/// addTooltipCollectedCallback(priority, callback).
+pub fn add_tooltip_collected_callback(priority: i32, f: TooltipCollected) {
+    registry(|r| add_cb(&mut r.callbacks.collected, priority, f, |f| *f as usize));
+}
+/// addRayTraceCallback(priority, callback).
+pub fn add_ray_trace_callback(priority: i32, f: RayTrace) {
+    registry(|r| add_cb(&mut r.callbacks.ray_trace, priority, f, |f| *f as usize));
+}
+/// addBeforeRenderCallback(priority, callback).
+pub fn add_before_render_callback(priority: i32, f: BeforeRender) {
+    registry(|r| add_cb(&mut r.callbacks.before_render, priority, f, |f| *f as usize));
+}
+/// addAfterRenderCallback(priority, callback).
+pub fn add_after_render_callback(priority: i32, f: AfterRender) {
+    registry(|r| add_cb(&mut r.callbacks.after_render, priority, f, |f| *f as usize));
+}
+/// addItemModNameCallback(priority, callback).
+pub fn add_item_mod_name_callback(priority: i32, f: ItemModName) {
+    registry(|r| add_cb(&mut r.callbacks.item_mod_name, priority, f, |f| *f as usize));
+}
+
+pub(crate) fn callbacks<R>(f: impl FnOnce(&Callbacks) -> R) -> R {
+    registry(|r| f(&r.callbacks))
+}
+
+/// The mod name the item mod name callbacks give an item, if any (WailaClientRegistration's itemModNameCallback).
+pub(crate) fn item_mod_name(h: &dyn ClientHost, item: &str) -> Option<String> {
+    let cbs: Vec<ItemModName> = callbacks(|c| c.item_mod_name.iter().map(|(_, f)| *f).collect());
+    cbs.into_iter().find_map(|f| f(h, item))
+}
+
+// ---- Harvest tool registry (IWailaClientRegistration.addHarvestPlugin, ToolTypeRegistry) ----
+
+/// A tier's test of a block (ToolTier's predicate): whether this tier's tool is right for it.
+pub type TierTest = fn(&dyn ClientHost, &str) -> bool;
+
+/// ToolTier: a tool of one tier, the item its icon shows, and how it is tested. Without a test it is
+/// `ToolTier.item`: the game's `isCorrectToolForDrops` for a default stack of the item. `extra_blocks` are blocks it
+/// also suits (addExtraBlocks).
+#[derive(Clone, Debug)]
+pub struct ToolTier {
+    pub uid: String,
+    pub item: String,
+    pub test: Option<TierTest>,
+    pub always_fail: bool,
+    pub extra_blocks: Vec<String>,
+}
+
+impl ToolTier {
+    /// ToolTier.item(item): the item's own rule, uid the item id.
+    pub fn item(item: &str) -> Self {
+        Self { uid: item.to_owned(), item: item.to_owned(), test: None, always_fail: false, extra_blocks: Vec::new() }
+    }
+    /// ToolTier.of(uid, tool, predicate).
+    pub fn of(uid: &str, item: &str, test: TierTest) -> Self {
+        Self { uid: uid.to_owned(), item: item.to_owned(), test: Some(test), always_fail: false, extra_blocks: Vec::new() }
+    }
+    /// ToolTier.alwaysFail(item): shown in lists, never right.
+    pub fn always_fail(item: &str) -> Self {
+        Self { uid: item.to_owned(), item: item.to_owned(), test: None, always_fail: true, extra_blocks: Vec::new() }
+    }
+}
+
+/// ToolType: tiers lowest first; `skip_insta` leaves out blocks that break at once and need no tool
+/// (SimpleToolType.skipInstaBreakingBlock).
+#[derive(Clone, Debug)]
+pub struct ToolType {
+    pub uid: String,
+    pub skip_insta: bool,
+    pub tiers: Vec<ToolTier>,
+}
+
+fn vanilla_tools() -> Vec<ToolType> {
+    let tiers = |kind: &str| -> Vec<ToolTier> {
+        ["wooden", "golden", "stone", "copper", "iron", "diamond", "netherite"]
+            .iter()
+            .map(|m| ToolTier::item(&format!("minecraft:{m}_{kind}")))
+            .collect()
+    };
+    let mut v: Vec<ToolType> = ["pickaxe", "axe", "shovel", "hoe"]
+        .iter()
+        .map(|k| ToolType { uid: format!("jade:{k}"), skip_insta: true, tiers: tiers(k) })
+        .collect();
+    v.push(ToolType { uid: "jade:sword".into(), skip_insta: true, tiers: vec![ToolTier::item("minecraft:wooden_sword")] });
+    v.push(ToolType { uid: "jade:shears".into(), skip_insta: false, tiers: vec![ToolTier::item("minecraft:shears")] });
+    v
+}
+
+/// Runs `f` on the tool types, Jade's own registered first.
+pub(crate) fn with_tools<R>(f: impl FnOnce(&mut Vec<ToolType>, &mut u32) -> R) -> R {
+    registry(|r| {
+        if r.tool_types.is_empty() {
+            r.tool_types = vanilla_tools();
+        }
+        f(&mut r.tool_types, &mut r.tools_generation)
+    })
+}
+
+/// The harvest tool types as they are now (ToolTypeRegistry), and a number that changes with each edit.
+pub(crate) fn tool_types() -> (Vec<ToolType>, u32) {
+    with_tools(|t, g| (t.clone(), *g))
+}
+
+/// ToolTypeRegistry.type(uid, skipInstaBreakingBlock): the type, added (with no tiers) if new.
+pub fn tool_type(uid: &str, skip_insta: bool) {
+    with_tools(|t, g| {
+        if !t.iter().any(|x| x.uid == uid) {
+            t.push(ToolType { uid: uid.to_owned(), skip_insta, tiers: Vec::new() });
+            *g += 1;
+        }
+    });
+}
+
+/// ToolType.addTier: a tier after the type's others (the type is added if new).
+pub fn add_tool_tier(type_uid: &str, tier: ToolTier) {
+    tool_type(type_uid, true);
+    with_tools(|t, g| {
+        if let Some(ty) = t.iter_mut().find(|x| x.uid == type_uid)
+            && !ty.tiers.iter().any(|x| x.uid == tier.uid)
+        {
+            ty.tiers.push(tier);
+            *g += 1;
+        }
+    });
+}
+
+/// ToolTypeRegistry.insertTierBefore / insertTierAfter: `tier` next to `target` in `type_uid` (after the others
+/// when `target` isn't there). True when inserted next to `target`.
+pub fn insert_tool_tier(type_uid: &str, target: &str, tier: ToolTier, after: bool) -> bool {
+    tool_type(type_uid, true);
+    with_tools(|t, g| {
+        let Some(ty) = t.iter_mut().find(|x| x.uid == type_uid) else { return false };
+        if ty.tiers.iter().any(|x| x.uid == tier.uid) {
+            return false;
+        }
+        *g += 1;
+        match ty.tiers.iter().position(|x| x.uid == target) {
+            Some(i) => {
+                ty.tiers.insert(if after { i + 1 } else { i }, tier);
+                true
+            }
+            None => {
+                ty.tiers.push(tier);
+                false
+            }
+        }
+    })
+}
+
+/// ToolType.removeTier.
+pub fn remove_tool_tier(type_uid: &str, tier_uid: &str) {
+    with_tools(|t, g| {
+        if let Some(ty) = t.iter_mut().find(|x| x.uid == type_uid) {
+            let n = ty.tiers.len();
+            ty.tiers.retain(|x| x.uid != tier_uid);
+            if ty.tiers.len() != n {
+                *g += 1;
+            }
+        }
+    });
+}
+
+/// ToolTier.addExtraBlocks: blocks a tier also suits.
+pub fn add_tier_extra_blocks(type_uid: &str, tier_uid: &str, blocks: &[&str]) {
+    with_tools(|t, g| {
+        if let Some(tier) = t
+            .iter_mut()
+            .find(|x| x.uid == type_uid)
+            .and_then(|ty| ty.tiers.iter_mut().find(|x| x.uid == tier_uid))
+        {
+            for b in blocks {
+                if !tier.extra_blocks.iter().any(|x| x == b) {
+                    tier.extra_blocks.push((*b).to_owned());
+                }
+            }
+            *g += 1;
+        }
+    });
 }
 
 /// `registerProgress`: adds a progress provider (once). A mod block with no provider still gets a bar from the ints
@@ -579,6 +942,83 @@ pub(crate) fn hidden_storage(block: &str) -> [bool; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_text_and_priority_cross_the_wire() {
+        let line = Line::new()
+            .with(El::Priority(1000))
+            .with(El::ItemText {
+                id: "minecraft:beef".into(),
+                text: tr("jade.seconds", "{0}s", &["12"]),
+                components: None,
+            });
+        let d = decode(&encode(&line));
+        assert_eq!(d.els.len(), 2);
+        assert_eq!(d.els[0], El::Priority(1000));
+        assert!(matches!(&d.els[1], El::ItemText { id, components: None, .. } if id == "minecraft:beef"));
+        assert_eq!(line_priority(&d), 1000);
+    }
+
+    #[test]
+    fn lines_sort_by_priority_keeping_ties_in_order() {
+        let mut lines = vec![
+            Line::text("title").with(El::Priority(-10100)),
+            Line::text("body a"),
+            Line::text("storage").with(El::Priority(1000)),
+            Line::text("mod body"),
+            Line::text("head").with(El::Priority(position::HEAD)),
+            Line::text("mod").with(El::Priority(9999)),
+        ];
+        let mut tagged = vec![Line::text("x"), Line::text("y")];
+        tag_lines(&mut tagged, 1, 500);
+        assert_eq!(line_priority(&tagged[0]), 0);
+        assert_eq!(line_priority(&tagged[1]), 500);
+        sort_lines(&mut lines);
+        let order: Vec<String> = lines
+            .iter()
+            .map(|l| match &l.els[0] {
+                El::Text(t) => t.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(order, ["title", "head", "body a", "mod body", "storage", "mod"]);
+        assert!(lines.iter().all(|l| l.els.iter().all(|e| !matches!(e, El::Priority(_)))));
+    }
+
+    #[test]
+    fn callbacks_run_in_priority_order() {
+        fn a(_: &dyn ClientHost, _: &str) -> Option<String> { None }
+        fn b(_: &dyn ClientHost, _: &str) -> Option<String> { None }
+        fn c(_: &dyn ClientHost, _: &str) -> Option<String> { None }
+        let mut list: Vec<(i32, ItemModName)> = Vec::new();
+        add_cb(&mut list, 5, a as ItemModName, |f| *f as usize);
+        add_cb(&mut list, -1, b as ItemModName, |f| *f as usize);
+        add_cb(&mut list, 5, c as ItemModName, |f| *f as usize);
+        add_cb(&mut list, 0, a as ItemModName, |f| *f as usize);
+        let p: Vec<i32> = list.iter().map(|(p, _)| *p).collect();
+        assert_eq!(p, [-1, 5, 5]);
+        assert_eq!(list[1].1 as usize, a as usize);
+    }
+
+    #[test]
+    fn harvest_registry_starts_with_jades_types_and_takes_new_tiers() {
+        let (types, g0) = tool_types();
+        let uids: Vec<&str> = types.iter().map(|t| t.uid.as_str()).collect();
+        assert_eq!(uids, ["jade:pickaxe", "jade:axe", "jade:shovel", "jade:hoe", "jade:sword", "jade:shears"]);
+        assert_eq!(types[0].tiers[0].item, "minecraft:wooden_pickaxe");
+        assert!(!types[5].skip_insta);
+        assert!(insert_tool_tier("jade:pickaxe", "minecraft:iron_pickaxe", ToolTier::item("testmod:bronze_pickaxe"), false));
+        add_tool_tier("testmod:hammer", ToolTier::item("testmod:stone_hammer"));
+        add_tier_extra_blocks("testmod:hammer", "testmod:stone_hammer", &["minecraft:glass"]);
+        let (types, g1) = tool_types();
+        assert!(g1 > g0);
+        let pick: Vec<&str> = types[0].tiers.iter().map(|t| t.item.as_str()).collect();
+        assert_eq!(&pick[3..6], ["minecraft:copper_pickaxe", "testmod:bronze_pickaxe", "minecraft:iron_pickaxe"]);
+        let hammer = types.iter().find(|t| t.uid == "testmod:hammer").unwrap();
+        assert_eq!(hammer.tiers[0].extra_blocks, ["minecraft:glass"]);
+        remove_tool_tier("jade:pickaxe", "testmod:bronze_pickaxe");
+        assert_eq!(tool_types().0[0].tiers.len(), 7);
+    }
 
     #[test]
     fn wire_round_trip_new_elements() {

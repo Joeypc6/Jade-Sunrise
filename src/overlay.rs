@@ -678,60 +678,6 @@ fn face_of(point: [f64; 3], pos: [i32; 3]) -> [i32; 3] {
     best.0
 }
 
-/// VanillaPlugin's harvest plugin: each ToolType's tiers, lowest first, and its skipInstaBreakingBlock.
-const TOOL_TYPES: [(&[&str], bool); 6] = [
-    (
-        &[
-            "minecraft:wooden_pickaxe",
-            "minecraft:golden_pickaxe",
-            "minecraft:stone_pickaxe",
-            "minecraft:copper_pickaxe",
-            "minecraft:iron_pickaxe",
-            "minecraft:diamond_pickaxe",
-            "minecraft:netherite_pickaxe",
-        ],
-        true,
-    ),
-    (
-        &[
-            "minecraft:wooden_axe",
-            "minecraft:golden_axe",
-            "minecraft:stone_axe",
-            "minecraft:copper_axe",
-            "minecraft:iron_axe",
-            "minecraft:diamond_axe",
-            "minecraft:netherite_axe",
-        ],
-        true,
-    ),
-    (
-        &[
-            "minecraft:wooden_shovel",
-            "minecraft:golden_shovel",
-            "minecraft:stone_shovel",
-            "minecraft:copper_shovel",
-            "minecraft:iron_shovel",
-            "minecraft:diamond_shovel",
-            "minecraft:netherite_shovel",
-        ],
-        true,
-    ),
-    (
-        &[
-            "minecraft:wooden_hoe",
-            "minecraft:golden_hoe",
-            "minecraft:stone_hoe",
-            "minecraft:copper_hoe",
-            "minecraft:iron_hoe",
-            "minecraft:diamond_hoe",
-            "minecraft:netherite_hoe",
-        ],
-        true,
-    ),
-    (&["minecraft:wooden_sword"], true),
-    (&["minecraft:shears"], false),
-];
-
 /// Whether `tool` harvests `block`: `facts::shearable` for loot-table-shearable blocks, otherwise the game's own
 /// `ItemStack.isCorrectToolForDrops` rule for a default stack of `tool`.
 fn tool_correct(h: &dyn ClientHost, tool: &str, block: &str) -> bool {
@@ -758,7 +704,11 @@ thread_local! {
 
 /// HarvestToolProvider.getTool, cached per block: the lowest tier of each tool type that suits it.
 fn harvest_tools(h: &dyn ClientHost, block: &str, insta: bool) -> Vec<String> {
-    let epoch = (opts::settings_epoch(), crate::facts::shears_generation());
+    let (types, generation) = api::tool_types();
+    let epoch = (
+        opts::settings_epoch(),
+        crate::facts::shears_generation() ^ generation.rotate_left(16),
+    );
     if let Some(t) = HARVEST.with_borrow_mut(|(at, cache)| {
         if *at != epoch {
             *at = epoch;
@@ -768,13 +718,22 @@ fn harvest_tools(h: &dyn ClientHost, block: &str, insta: bool) -> Vec<String> {
     }) {
         return t;
     }
+    // ToolType.test: each type's lowest tier that suits the block (SimpleToolType, ToolTier.isCorrectTool).
     let mut tools = Vec::new();
-    for (tiers, skip_insta) in TOOL_TYPES {
-        if skip_insta && insta {
+    for ty in &types {
+        if ty.skip_insta && insta {
             continue;
         }
-        if let Some(t) = tiers.iter().find(|t| tool_correct(h, t, block)) {
-            tools.push((*t).to_owned());
+        let ok = |t: &api::ToolTier| {
+            !t.always_fail
+                && (t.extra_blocks.iter().any(|b| b == block)
+                    || match t.test {
+                        Some(test) => test(h, block),
+                        None => tool_correct(h, &t.item, block),
+                    })
+        };
+        if let Some(t) = ty.tiers.iter().find(|t| ok(t)) {
+            tools.push(t.item.clone());
         }
     }
     HARVEST.with_borrow_mut(|(_, cache)| cache.insert(block.to_owned(), tools.clone()));
@@ -1730,8 +1689,106 @@ pub struct BuiltBox {
     pub sneaky: bool,
 }
 
+/// What the providers and callbacks see for `seen` (the Accessor).
+pub(crate) fn target_of(seen: &Seen) -> Target {
+    match seen {
+        Seen::Block {
+            pos, block, state, hit, ..
+        } => Target::Block {
+            pos: *pos,
+            block: block.clone(),
+            state: state.clone(),
+            hit: *hit,
+        },
+        Seen::Entity { id, .. } => Target::Entity {
+            id: *id,
+            kind: with(|c| c.entity_data.as_ref().filter(|d| d.id == *id).map(|d| d.kind.clone()))
+                .unwrap_or_default(),
+        },
+    }
+}
+
+/// A callback's target back as what the box shows: a block keeps what the ray knew of it when it is the same one.
+fn seen_of(h: &dyn ClientHost, t: Target, was: Option<&Seen>) -> Option<Seen> {
+    let (eye, _) = aim(h).unwrap_or(([0.0; 3], [0.0; 3]));
+    let dist = |p: [f64; 3]| (0..3).map(|i| (p[i] - eye[i]).powi(2)).sum::<f64>().sqrt();
+    match t {
+        Target::Block {
+            pos,
+            block,
+            state,
+            hit,
+        } => {
+            if let Some(Seen::Block {
+                pos: p,
+                real,
+                face,
+                dist: d,
+                ..
+            }) = was
+                && *p == pos
+            {
+                return Some(Seen::Block {
+                    pos,
+                    block,
+                    real: real.clone(),
+                    state,
+                    hit,
+                    dist: *d,
+                    face: *face,
+                });
+            }
+            let real = level(h)
+                .and_then(|l| l.block(h, pos))
+                .and_then(|b| b.id(h).map(str::to_owned))
+                .unwrap_or_else(|| block.clone());
+            Some(Seen::Block {
+                pos,
+                block,
+                real,
+                state,
+                hit,
+                dist: dist(hit),
+                face: [0, 0, 0],
+            })
+        }
+        Target::Entity { id, .. } => {
+            let point = h.entity(id).and_then(|e| e.position(h))?;
+            Some(Seen::Entity {
+                id,
+                point,
+                dist: dist(point),
+            })
+        }
+    }
+}
+
+/// JadeRayTraceCallback: each callback, lowest priority first, may change what the box shows.
+fn ray_trace(h: &dyn ClientHost, seen: Option<Seen>) -> Option<Seen> {
+    let cbs: Vec<api::RayTrace> = api::callbacks(|c| c.ray_trace.iter().map(|(_, f)| *f).collect());
+    if cbs.is_empty() {
+        return seen;
+    }
+    let original = seen.as_ref().map(target_of);
+    let mut current = original.clone();
+    for f in cbs {
+        current = f(h, current, original.as_ref());
+    }
+    if current == original {
+        return seen;
+    }
+    current.and_then(|t| seen_of(h, t, seen.as_ref()))
+}
+
 /// The box for what is seen: None when nothing can be said yet (an entity the server hasn't described).
 pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
+    let callback_target = target_of(seen);
+    // JadeBeforeTooltipCollectCallback: any may stop the box.
+    let before: Vec<api::BeforeTooltipCollect> =
+        api::callbacks(|c| c.before_collect.iter().map(|(_, f)| *f).collect());
+    if before.into_iter().any(|f| f(h, &callback_target)) {
+        return None;
+    }
     let details = with(|c| c.details);
     let theme = theme::current(h);
     let mut badge = false;
@@ -1896,8 +1953,12 @@ pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
             title_line.els.extend(tool);
         }
     }
+    // ObjectNameProvider (-10100) and HarvestToolProvider on its own line (8000).
     let mut lines = vec![title_line];
+    api::tag_lines(&mut lines, 0, -10100);
     lines.extend(tool_line);
+    api::tag_lines(&mut lines, 1, 8000);
+    let body_from = lines.len();
     let target = match seen {
         Seen::Block {
             pos,
@@ -1942,9 +2003,13 @@ pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
             }
         }
     };
+    // Other mods' client providers, each at its priority (sort-order.json may override it).
     for p in api::registry(|r| r.client.clone()) {
-        p(h, &target, &mut lines);
+        let from = lines.len();
+        (p.f)(h, &target, &mut lines);
+        api::tag_lines(&mut lines, from, api::priority_of(h, p.uid, p.priority));
     }
+    let _ = body_from;
     // The server's lines, while fresh.
     with(|c| match seen {
         Seen::Block { pos, .. } => {
@@ -1968,7 +2033,9 @@ pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
                 El::Text(t) | El::Small(t) | El::Mark(t) | El::Title(t) | El::SpecialId(t) => {
                     *t = resolve(h, t)
                 }
-                El::Bar { text, .. } | El::FluidBar { text, .. } => *text = resolve(h, text),
+                El::Bar { text, .. } | El::FluidBar { text, .. } | El::ItemText { text, .. } => {
+                    *text = resolve(h, text)
+                }
                 _ => {}
             }
         }
@@ -1997,12 +2064,30 @@ pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
     }
     info_lines(h, seen, kind.as_deref(), &special_ids, &mut lines);
     if on(h, "mod_name") {
-        let text = format!("{}{}", theme.mod_code, mod_name(h, &ns));
+        // ModNameProvider (9999): the item mod name callbacks for the block's icon item first (ModIdentification).
+        let name = icon
+            .as_deref()
+            .filter(|_| matches!(seen, Seen::Block { .. }))
+            .and_then(|i| api::item_mod_name(h, i))
+            .unwrap_or_else(|| mod_name(h, &ns));
+        let text = format!("{}{}", theme.mod_code, name);
+        let at = lines.len();
         lines.push(if on(h, "mod_name_smaller") {
             Line::new().with(El::Small(text))
         } else {
             Line::text(text)
         });
+        api::tag_lines(&mut lines, at, 9999);
+    }
+    // Jade's and other mods' lines in priority order (PriorityStore), then JadeTooltipCollectedCallback.
+    api::sort_lines(&mut lines);
+    let collected: Vec<api::TooltipCollected> =
+        api::callbacks(|c| c.collected.iter().map(|(_, f)| *f).collect());
+    for f in collected {
+        f(h, &callback_target, &mut lines);
+    }
+    for l in &mut lines {
+        l.els.retain(|e| !matches!(e, El::Priority(_)));
     }
     if on(h, "debug_mode") {
         lines.push(Line::text(format!("§8{seen:?}")));
@@ -2061,7 +2146,8 @@ fn size(h: &dyn ClientHost, e: &El) -> (f32, f32) {
     match e {
         El::Text(t) => (gfx::width(h, t), 9.0),
         El::Item { small: true, .. } | El::Stack { small: true, .. } => (10.0, 9.0),
-        El::Item { .. } | El::Stack { .. } => (18.0, 18.0),
+        El::Item { .. } | El::Stack { .. } | El::ItemText { .. } => (18.0, 18.0),
+        El::Priority(_) => (0.0, 0.0),
         El::Arrow(_) => (22.0, 16.0),
         El::Bar { text, .. } | El::FluidBar { text, .. } => {
             ((gfx::width(h, text) + 6.0).max(100.0), 12.0)
@@ -2131,6 +2217,18 @@ fn draw_el(
             components,
         } => {
             draw_item_el(g, id, Some(components), *count, *small, x, y, look);
+        }
+        // ItemView.amountText: the text where the count would be, right-aligned under the icon.
+        El::ItemText {
+            id,
+            text,
+            components,
+        } => {
+            draw_item_el(g, id, components.as_ref(), 1, false, x, y, look);
+            if !text.is_empty() {
+                let w = gfx::width(g.h, text);
+                g.text(text, [x + 18.0 - w, y + 10.0], look.amount, look.shadow);
+            }
         }
         // JadeUI.progressArrow: jade:progress_base, then jade:progress clipped to the done part.
         El::Arrow(f) => {
@@ -2282,6 +2380,7 @@ fn draw_el(
             );
         }
         El::Space(_)
+        | El::Priority(_)
         | El::Icon(_)
         | El::StackIcon { .. }
         | El::Badge
@@ -2641,6 +2740,7 @@ pub fn draw_layer(h: &dyn ClientHost, d: &mut dyn DrawContext) {
         }
         (s, _) => s,
     };
+    let seen = ray_trace(h, seen);
     with(|c| {
         c.seen = seen.clone();
         c.active = true;
@@ -2683,7 +2783,23 @@ pub fn draw_layer(h: &dyn ClientHost, d: &mut dyn DrawContext) {
             with(|c| c.speak = Some(text));
         }
     }
-    draw_box(d, h, &built, false, true);
+    // JadeBeforeRenderCallback / JadeAfterRenderCallback around the box.
+    let render_cbs = api::callbacks(|c| (!c.before_render.is_empty() || !c.after_render.is_empty())
+        .then(|| (c.before_render.clone(), c.after_render.clone())));
+    let Some((before, after)) = render_cbs else {
+        draw_box(d, h, &built, false, true);
+        return;
+    };
+    let target = target_of(&seen);
+    let theme = theme::current(h);
+    let rect = place(h, d.size(), &built, theme.padding(), false, &theme).rect;
+    if before.iter().any(|(_, f)| f(h, &target, rect, d)) {
+        return;
+    }
+    let rect = draw_box(d, h, &built, false, true);
+    for (_, f) in after {
+        f(h, &target, rect, d);
+    }
 }
 
 /// Mod Name on Item Tooltip: the stack's mod at the end of its tooltip.
@@ -2693,12 +2809,13 @@ pub fn item_tooltip(h: &dyn ClientHost, e: &mut ItemTooltipEvent<'_>) {
     }
     let id = e.stack.item().id(h).unwrap_or_default().to_owned();
     let ns = id.split_once(':').map_or("minecraft", |(n, _)| n);
+    let name = api::item_mod_name(h, &id).unwrap_or_else(|| mod_name(h, ns));
     let mut style = mod_api::text::TextStyle::default();
     style.color = Some("blue".to_owned());
     style.italic = Some(true);
     let _ = e
         .lines
-        .push(Text::literal(mod_name(h, ns)).with_style(style), u32::MAX);
+        .push(Text::literal(name).with_style(style), u32::MAX);
 }
 
 /// The plain text of a box, line by line (what Narrate Target would say).

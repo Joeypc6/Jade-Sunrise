@@ -186,7 +186,8 @@ pub fn lines(
         let max = l.max_health(host).unwrap_or(20.0).max(1.0);
         let absorb = float(cget(nbt, "AbsorptionAmount")).unwrap_or(0.0).max(0.0) as f32;
         if on(host, "entity_health") {
-            lines.push(Line::new().with(El::Hearts {
+            // EntityHealthAndArmorProvider: priority -8000.
+            lines.push(Line::new().with(El::Priority(-8000)).with(El::Hearts {
                 health,
                 max,
                 absorb,

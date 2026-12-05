@@ -277,7 +277,10 @@ fn block_request(
     } else {
         vanilla_block(host, &req, p, level, slot, &mut lines);
         for provider in api::registry(|r| r.server.clone()) {
-            provider(host, &req, &mut lines);
+            let from = lines.len();
+            (provider.f)(host, &req, &mut lines);
+            let priority = api::priority_of(&*host, provider.uid, provider.priority);
+            api::tag_lines(&mut lines, from, priority);
         }
     }
     REQUEST_HIT.with_borrow_mut(|h| *h = None);
@@ -520,7 +523,10 @@ fn describe(
     let mut lines = Vec::new();
     crate::entities::lines(host, &req, p, level, e, &kind, &nbt, &mut lines);
     for provider in api::registry(|r| r.server_entity.clone()) {
-        provider(host, &req, e, &mut lines);
+        let from = lines.len();
+        (provider.f)(host, &req, e, &mut lines);
+        let priority = api::priority_of(&*host, provider.uid, provider.priority);
+        api::tag_lines(&mut lines, from, priority);
     }
     let icon_line = match icon_comp.as_ref().and_then(api::encode_components) {
         Some(hex) if !icon.is_empty() => format!("{icon} {hex}"),
@@ -1017,16 +1023,16 @@ fn vanilla_block(
             };
             let (spent, total) = (ints("CookingTimes"), ints("CookingTotalTimes"));
             let mut l = Line::new();
+            // CampfireProvider: each cooking stack with its time left as its amount text (ItemView.amountText).
             for (s, id, n, c) in &items {
-                l = l.with(Line::item_with(id, *n, c.clone()));
                 let i = *s as usize;
-                if let (Some(t), Some(c)) = (total.get(i), spent.get(i))
-                    && *t > 0
-                {
-                    l = l.with(El::Text(format!(
-                        "§f{}",
-                        seconds_marker(i64::from((t - c).max(0)))
-                    )));
+                match (total.get(i), spent.get(i)) {
+                    (Some(t), Some(done)) => l = l.with(El::ItemText {
+                        id: id.clone(),
+                        text: seconds_marker(i64::from(t - done)),
+                        components: c.clone().filter(|c| !c.is_empty()),
+                    }),
+                    _ => l = l.with(Line::item_with(id, *n, c.clone())),
                 }
             }
             if !l.els.is_empty() {
@@ -1140,7 +1146,9 @@ fn vanilla_block(
     {
         lines.push(Line::new().with(El::Title(tr("jade.access.block.locked", "Locked {0}", &[]))));
     }
-    // The universal providers, for every block entity: energy, items, fluids, through the capabilities.
+    // The universal providers, for every block entity: energy, items, fluids, through the capabilities
+    // (EnergyStorageProvider, ItemStorageProvider, FluidStorageProvider and ProgressProvider: priority 1000).
+    let storage_from = lines.len();
     if on(host, "energy_storage") && !hidden[1] && (details || !on(host, "energy_detailed")) {
         energy_lines(host, level, pos, lines);
     }
@@ -1172,6 +1180,7 @@ fn vanilla_block(
         }
     }
     push_progress(progress, lines);
+    api::tag_lines(lines, storage_from, 1000);
 }
 
 /// ProgressProvider.Client: each bar, its text above it, small.
