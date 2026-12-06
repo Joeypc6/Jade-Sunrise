@@ -1,5 +1,20 @@
 # Changelog
 
+## 26.3.18 (2026-12-06)
+
+Targets Sunrise Dev 814d486. Fixes from the registry review (sunrise-org/sunrise-mods#801):
+
+- Health and armour from the server are clamped to finite values (0 to 1 000 000) and the hearts or number display is
+  chosen before any icon is counted, so a huge or broken value draws as a number instead of stalling or panicking
+  the HUD. At most 2048 health or armour points draw as icons.
+- The armour row is placed beside or under the hearts row found after the server's armour rows are removed.
+- Health shown as numbers is measured as drawn, so the armour beside it no longer overlaps it.
+- Tooltip text from the server (translation fallbacks, `select` patterns, title rewrites) shares one depth, work and
+  output budget per overlay box, so nested or oversized patterns stop early.
+- Campfire cook times: a stack with no cooking time shows as a plain item, and the time left never goes below zero.
+- The page and NOTICE describe the current port (config screens, pin screen and provider API are in; block facts
+  come from the game at runtime).
+
 ## 26.3.17 (2026-12-05)
 
 Targets Sunrise Dev 814d486. Audit: 91% of Jade 26.3.5 (43 of 47 rows Same, each checked in game; see

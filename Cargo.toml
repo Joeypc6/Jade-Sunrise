@@ -1,6 +1,6 @@
 [package]
 name = "mod-jade"
-version = "26.3.17"
+version = "26.3.18"
 edition = "2024"
 
 [dependencies]

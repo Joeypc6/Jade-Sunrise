@@ -767,23 +767,42 @@ fn locked_chest_halves(
     halves: [Option<[i32; 3]>; 2],
     mut locked: impl FnMut([i32; 3]) -> bool,
 ) -> bool {
-    let [Some(first), Some(second)] = halves else { return true };
+    let [Some(first), Some(second)] = halves else {
+        return true;
+    };
     first == second || (first != pos && second != pos) || locked(first) || locked(second)
 }
 
-fn double_chest_locked(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], block: &str) -> bool {
-    let chest = block.strip_prefix("minecraft:").is_some_and(|id| {
-        matches!(id, "chest" | "trapped_chest") || id.ends_with("copper_chest")
-    });
-    if !chest || !matches!(level.block_property(host, pos, "type"), Some("left" | "right")) {
+fn double_chest_locked(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    block: &str,
+) -> bool {
+    let chest = block
+        .strip_prefix("minecraft:")
+        .is_some_and(|id| matches!(id, "chest" | "trapped_chest") || id.ends_with("copper_chest"));
+    if !chest
+        || !matches!(
+            level.block_property(host, pos, "type"),
+            Some("left" | "right")
+        )
+    {
         return false;
     }
-    let Some(items) = level.capability(host, &ITEMS, pos, None) else { return true };
+    let Some(items) = level.capability(host, &ITEMS, pos, None) else {
+        return true;
+    };
     if items.size(host) != 54 {
         return true;
     }
     // The vanilla ITEMS handler reports the owning block for each 27-slot half.
-    let halves = [0, 27].map(|i| items.backing(host, i).filter(|slot| slot.level == level).map(|slot| slot.pos));
+    let halves = [0, 27].map(|i| {
+        items
+            .backing(host, i)
+            .filter(|slot| slot.level == level)
+            .map(|slot| slot.pos)
+    });
     // The SDK exposes lock data, but no LockCode.canUnlock query. Keep both halves
     // out of the overlay whenever either is locked or its block entity is unavailable.
     locked_chest_halves(pos, halves, |half| {
@@ -1027,11 +1046,14 @@ fn vanilla_block(
             for (s, id, n, c) in &items {
                 let i = *s as usize;
                 match (total.get(i), spent.get(i)) {
-                    (Some(t), Some(done)) => l = l.with(El::ItemText {
-                        id: id.clone(),
-                        text: seconds_marker(i64::from(t - done)),
-                        components: c.clone().filter(|c| !c.is_empty()),
-                    }),
+                    // Widened before subtracting, never below zero, and only for a stack with a cooking time.
+                    (Some(&t), Some(&done)) if t > 0 => {
+                        l = l.with(El::ItemText {
+                            id: id.clone(),
+                            text: seconds_marker((i64::from(t) - i64::from(done)).max(0)),
+                            components: c.clone().filter(|c| !c.is_empty()),
+                        })
+                    }
                     _ => l = l.with(Line::item_with(id, *n, c.clone())),
                 }
             }

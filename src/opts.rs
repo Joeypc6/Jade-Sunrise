@@ -963,70 +963,151 @@ pub const OPTIONS: &[Opt] = &[
 /// `{0}`, `{1,choice,...}` and `{1,select,...}` (JadeClient.formatString's MessageFormat; `select` takes the case named
 /// by the argument, else `other`, and fills the case's own `{n}`). What an argument says isn't read again.
 pub fn fill(pattern: &str, args: &[&str]) -> String {
+    fill_at(pattern, args, 0)
+}
+
+/// How deep `select` cases may nest, and, while [`with_text_budget`] runs, how many characters all the formatting
+/// in it may step over and write (server-supplied patterns and arguments share one budget per box).
+const FILL_DEPTH: u32 = 8;
+const TEXT_WORK: usize = 200_000;
+const TEXT_OUT: usize = 16_384;
+
+thread_local! {
+    /// The work and output left while a budget runs (None: only the depth limit applies).
+    static TEXT_BUDGET: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with one formatting budget shared by every [`fill`] in it.
+pub fn with_text_budget<R>(f: impl FnOnce() -> R) -> R {
+    let before = TEXT_BUDGET.replace(Some((TEXT_WORK, TEXT_OUT)));
+    let r = f();
+    TEXT_BUDGET.set(before);
+    r
+}
+
+/// Takes `work` steps from the running budget; false once it is spent.
+fn charge_work(work: usize) -> bool {
+    TEXT_BUDGET.with(|b| match b.get() {
+        None => true,
+        Some((w, o)) => {
+            b.set(Some((w.saturating_sub(work), o)));
+            w >= work
+        }
+    })
+}
+
+/// Appends `text` within the running budget's output; false once it is spent (the text is cut there).
+fn push_budgeted(out: &mut String, text: &str) -> bool {
+    TEXT_BUDGET.with(|b| match b.get() {
+        None => {
+            out.push_str(text);
+            true
+        }
+        Some((w, o)) => {
+            let n = text.chars().count();
+            if n <= o {
+                out.push_str(text);
+                b.set(Some((w, o - n)));
+                true
+            } else {
+                out.extend(text.chars().take(o));
+                b.set(Some((w, 0)));
+                false
+            }
+        }
+    })
+}
+
+fn fill_at(pattern: &str, args: &[&str], depth: u32) -> String {
     let arg = |n: usize| args.get(n).copied().unwrap_or("");
+    if depth > FILL_DEPTH || !charge_work(pattern.len()) {
+        return String::new();
+    }
     let c: Vec<char> = pattern.chars().collect();
     let (mut out, mut i, mut next) = (String::new(), 0, 0);
     while i < c.len() {
+        if !charge_work(1) {
+            break;
+        }
         if c[i] == '%' {
             let digits = c[i + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
             let numbered = digits > 0 && c.get(i + 1 + digits) == Some(&'$');
             let at = if numbered { i + 2 + digits } else { i + 1 };
             match c.get(at) {
-                Some('%') if !numbered => out.push('%'),
+                Some('%') if !numbered => {
+                    if !push_budgeted(&mut out, "%") {
+                        break;
+                    }
+                }
                 Some('s' | 'd') if numbered => {
                     let n: usize = c[i + 1..i + 1 + digits]
                         .iter()
                         .collect::<String>()
                         .parse()
                         .unwrap_or(1);
-                    out.push_str(arg(n.saturating_sub(1)));
+                    if !push_budgeted(&mut out, arg(n.saturating_sub(1))) {
+                        break;
+                    }
                 }
                 Some('s' | 'd') => {
-                    out.push_str(arg(next));
+                    if !push_budgeted(&mut out, arg(next)) {
+                        break;
+                    }
                     next += 1;
                 }
                 _ => {
-                    out.push('%');
+                    if !push_budgeted(&mut out, "%") {
+                        break;
+                    }
                     i += 1;
                     continue;
                 }
             }
             i = at + 1;
         } else if c[i] == '{' {
-            let mut depth = 0;
+            let mut nest = 0i32;
+            let mut scanned = 0usize;
             let close = c[i..].iter().position(|ch| {
-                depth += match ch {
+                scanned += 1;
+                nest += match ch {
                     '{' => 1,
                     '}' => -1,
                     _ => 0,
                 };
-                depth == 0
+                nest == 0
             });
+            if !charge_work(scanned) {
+                break;
+            }
             let Some(close) = close else {
-                out.push('{');
+                if !push_budgeted(&mut out, "{") {
+                    break;
+                }
                 i += 1;
                 continue;
             };
             let body: String = c[i + 1..i + close].iter().collect();
             let mut parts = body.splitn(3, ',');
             let number = parts.next().and_then(|n| n.trim().parse::<usize>().ok());
-            match (number, parts.next().map(str::trim), parts.next()) {
-                (Some(n), None, _) => out.push_str(arg(n)),
+            let piece = match (number, parts.next().map(str::trim), parts.next()) {
+                (Some(n), None, _) => arg(n).to_owned(),
                 (Some(n), Some("choice"), Some(choices)) => {
-                    out.push_str(choice(choices, arg(n).parse::<f64>().unwrap_or(0.0)))
+                    choice(choices, arg(n).parse::<f64>().unwrap_or(0.0)).to_owned()
                 }
                 (Some(n), Some("select"), Some(cases)) => {
-                    out.push_str(&fill(select(cases, arg(n)), args))
+                    fill_at(select(cases, arg(n)), args, depth + 1)
                 }
-                _ => {
-                    out.push('{');
-                    out.push_str(&body);
-                    out.push('}');
-                }
+                _ => format!("{{{body}}}"),
+            };
+            if !push_budgeted(&mut out, &piece) {
+                break;
             }
             i += close + 1;
         } else {
-            out.push(c[i]);
+            let mut ch = [0u8; 4];
+            if !push_budgeted(&mut out, c[i].encode_utf8(&mut ch)) {
+                break;
+            }
             i += 1;
         }
     }
@@ -1419,6 +1500,47 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn hostile_nested_patterns_stay_within_the_budget() {
+        // 1000 nested select cases, each echoing the argument again.
+        let mut nested = String::from("{0}");
+        for _ in 0..1000 {
+            nested = format!("{{0,select,other{{{nested}{nested}}}}}");
+            if nested.len() > 200_000 {
+                break;
+            }
+        }
+        let start = std::time::Instant::now();
+        let big = "x".repeat(4000);
+        let out = with_text_budget(|| {
+            let mut all = String::new();
+            for _ in 0..50 {
+                all.push_str(&fill(&nested, &[&big]));
+                all.push_str(&fill(&"{".repeat(50_000), &[]));
+                all.push_str(&fill(&"%s".repeat(10_000), &[&big]));
+            }
+            all
+        });
+        assert!(out.chars().count() <= 16_384, "{}", out.len());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        // Deeper than the depth limit: nothing past it is filled.
+        let mut deep = String::from("DEEP");
+        for _ in 0..20 {
+            deep = format!("{{0,select,other{{{deep}}}}}");
+        }
+        assert!(!fill(&deep, &["a"]).contains("DEEP"));
+        // Ordinary patterns are unchanged, inside the budget or not.
+        assert_eq!(
+            with_text_budget(|| fill("{0,select,a{A {1}}other{O}}", &["a", "x"])),
+            "A x"
+        );
+        assert_eq!(fill("%s and %2$s", &["a", "b"]), "a and b");
+    }
 
     #[test]
     fn select_takes_the_named_case_and_fills_it() {

@@ -1695,36 +1695,59 @@ fn apply_directives(
     }
     // EntityHealthAndArmorProvider.Client: both on one line only when both are numbers.
     if let Some((absorb, armor)) = stats {
-        let mut hearts_at = None;
-        for (i, l) in lines.iter_mut().enumerate() {
-            for e in &mut l.els {
-                if let El::Hearts { absorb: a, .. } = e {
-                    *a = absorb;
-                    hearts_at = Some(i);
-                }
+        let o = StatOptions {
+            armor_on: on(h, "entity_armor"),
+            armor_max: num(h, "armor_max"),
+            health_max: num(h, "health_max"),
+            per_line: num(h, "health_per_line"),
+            fractions: on(h, "health_fractions"),
+        };
+        merge_health_armor(lines, absorb, armor, &o);
+    }
+}
+
+/// The options EntityHealthAndArmorProvider.Client reads.
+pub(crate) struct StatOptions {
+    pub armor_on: bool,
+    pub armor_max: f64,
+    pub health_max: f64,
+    pub per_line: f64,
+    pub fractions: bool,
+}
+
+/// EntityHealthAndArmorProvider.Client: the server's absorption onto the hearts, its armour rows replaced by one,
+/// beside the hearts only when both are numbers.
+pub(crate) fn merge_health_armor(lines: &mut Vec<Line>, absorb: f32, armor: f32, o: &StatOptions) {
+    let (absorb, armor) = (stat(absorb), stat(armor));
+    for l in lines.iter_mut() {
+        for e in &mut l.els {
+            if let El::Hearts { absorb: a, .. } = e {
+                *a = absorb;
             }
         }
-        lines.retain(|l| !l.els.iter().any(|e| matches!(e, El::Armor(_))));
-        if armor > 0.0 && on(h, "entity_armor") {
-            let armor_text = armor > num(h, "armor_max") as f32;
-            let hearts_text = hearts_at.is_some_and(|i| {
-                lines[i].els.iter().any(|e| match e {
-                    El::Hearts { max, absorb, .. } => {
-                        (((max.ceil() + absorb.ceil()) / 2.0).ceil() * 2.0)
-                            > num(h, "health_max") as f32
-                            || on(h, "health_fractions")
-                    }
-                    _ => false,
-                })
-            });
-            match hearts_at {
-                Some(i) if armor_text && hearts_text => {
-                    lines[i].els.push(El::Space(4.0));
-                    lines[i].els.push(El::Armor(armor));
+    }
+    lines.retain(|l| !l.els.iter().any(|e| matches!(e, El::Armor(_))));
+    // The hearts row as it is after the armour rows went (an index taken before would be stale).
+    let hearts_at = lines
+        .iter()
+        .rposition(|l| l.els.iter().any(|e| matches!(e, El::Hearts { .. })));
+    if armor > 0.0 && o.armor_on {
+        let armor_text = armor_icons(armor, o.armor_max).is_none();
+        let hearts_text = hearts_at.is_some_and(|i| {
+            lines[i].els.iter().any(|e| match e {
+                El::Hearts { max, absorb, .. } => {
+                    heart_icons(*max, *absorb, o.health_max, o.per_line, o.fractions).is_none()
                 }
-                Some(i) => lines.insert(i + 1, Line::new().with(El::Armor(armor))),
-                None => lines.insert(lines.len().min(1), Line::new().with(El::Armor(armor))),
+                _ => false,
+            })
+        });
+        match hearts_at {
+            Some(i) if armor_text && hearts_text => {
+                lines[i].els.push(El::Space(4.0));
+                lines[i].els.push(El::Armor(armor));
             }
+            Some(i) => lines.insert(i + 1, Line::new().with(El::Armor(armor))),
+            None => lines.insert(lines.len().min(1), Line::new().with(El::Armor(armor))),
         }
     }
 }
@@ -1874,6 +1897,11 @@ fn ray_trace(h: &dyn ClientHost, seen: Option<Seen>) -> Option<Seen> {
 
 /// The box for what is seen: None when nothing can be said yet (an entity the server hasn't described).
 pub fn build(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
+    // One formatting budget for the box: the server's patterns, markers and title rewrites share it.
+    crate::opts::with_text_budget(|| build_box(h, seen))
+}
+
+fn build_box(h: &dyn ClientHost, seen: &Seen) -> Option<BuiltBox> {
     let callback_target = target_of(seen);
     // JadeBeforeTooltipCollectCallback: any may stop the box.
     let before: Vec<api::BeforeTooltipCollect> =
@@ -2266,28 +2294,31 @@ fn size(h: &dyn ClientHost, e: &El) -> (f32, f32) {
         }
         El::Fluid(_) => (10.0, 9.0),
         El::Small(t) => (gfx::width(h, t) * 0.75, 7.0),
-        El::Hearts { max, absorb, .. } => {
-            let icons = ((max.ceil() + absorb.ceil()) / 2.0).ceil().max(1.0);
-            let line = num(h, "health_per_line").max(1.0) as f32;
-            if icons * 2.0 > num(h, "health_max") as f32 || on(h, "health_fractions") {
-                (gfx::width(h, &format!("{:.0}/{:.0}", 0, max)) + 10.0, 9.0)
-            } else {
-                let per = icons.min(line);
-                let rows = (icons / line).ceil();
-                (8.0 * per + 1.0, 5.0 + 4.0 * rows)
-            }
-        }
-        El::Armor(a) => {
-            if *a > num(h, "armor_max") as f32 {
-                (gfx::width(h, &format!("{a:.0}")) + 10.0, 9.0)
-            } else {
-                let icons = (a / 2.0).ceil();
-                (
-                    8.0 * icons.min(10.0) + 1.0,
-                    5.0 + 4.0 * (icons / 10.0).ceil(),
-                )
-            }
-        }
+        El::Hearts {
+            health,
+            max,
+            absorb,
+        } => match heart_icons(
+            *max,
+            *absorb,
+            num(h, "health_max"),
+            num(h, "health_per_line"),
+            on(h, "health_fractions"),
+        ) {
+            // Measured as drawn, so a line's later elements don't overlap the numbers.
+            None => (
+                gfx::width(h, &hearts_text(*health, *max, *absorb)) + 10.0,
+                9.0,
+            ),
+            Some(l) => (8.0 * l.per as f32 + 1.0, 5.0 + 4.0 * l.rows as f32),
+        },
+        El::Armor(a) => match armor_icons(*a, num(h, "armor_max")) {
+            None => (gfx::width(h, &format!("{:.0}", stat(*a))) + 10.0, 9.0),
+            Some(icons) => (
+                8.0 * icons.min(10) as f32 + 1.0,
+                5.0 + 4.0 * ((icons + 9) / 10) as f32,
+            ),
+        },
         El::Space(w) => (*w, 0.0),
         El::Energy => (10.0, 9.0),
         El::Mark(_)
@@ -2298,6 +2329,77 @@ fn size(h: &dyn ClientHost, e: &El) -> (f32, f32) {
         | El::Stats { .. }
         | El::SpecialId(_) => (0.0, 0.0),
     }
+}
+
+/// A health or armour value as drawn: finite, 0 to 1 000 000 (the server sends floats; anything else draws as 0).
+pub(crate) fn stat(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1_000_000.0)
+    } else {
+        0.0
+    }
+}
+
+/// HealthElement's text form: "health/max" (absorption counted in the health).
+pub(crate) fn hearts_text(health: f32, max: f32, absorb: f32) -> String {
+    let (health, max, absorb) = (stat(health), stat(max), stat(absorb));
+    format!("§f{:.0}/{:.0}", (health + absorb).ceil(), max.ceil())
+}
+
+/// HealthElement's heart grid: how many hearts, how many in a row, how many rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeartLayout {
+    pub icons: i32,
+    pub per: i32,
+    pub rows: i32,
+}
+
+/// HealthElement: hearts while their count (twice the icons) stays within Max Health for Render and fractions are
+/// off, else None (the numbers). Decided in f64 from clamped values before any cast, so nothing overflows.
+pub(crate) fn heart_icons(
+    max: f32,
+    absorb: f32,
+    health_max: f64,
+    per_line: f64,
+    fractions: bool,
+) -> Option<HeartLayout> {
+    let icons = ((f64::from(stat(max)).ceil() + f64::from(stat(absorb)).ceil()) / 2.0)
+        .ceil()
+        .max(1.0);
+    // The option is the player's; a hard ceiling still keeps one frame's sprites bounded.
+    let limit = if health_max.is_finite() {
+        health_max.clamp(0.0, 2048.0)
+    } else {
+        0.0
+    };
+    if fractions || icons * 2.0 > limit {
+        return None;
+    }
+    let icons = icons as i32;
+    let line = if per_line.is_finite() {
+        per_line.clamp(1.0, 1024.0) as i32
+    } else {
+        1
+    };
+    Some(HeartLayout {
+        icons,
+        per: icons.min(line),
+        rows: (icons + line - 1) / line,
+    })
+}
+
+/// ArmorElement: armour icons while the value stays within Max Armors for Render, else None (the number).
+pub(crate) fn armor_icons(armor: f32, armor_max: f64) -> Option<i32> {
+    let armor = f64::from(stat(armor));
+    let limit = if armor_max.is_finite() {
+        armor_max.clamp(0.0, 2048.0)
+    } else {
+        0.0
+    };
+    if armor > limit {
+        return None;
+    }
+    Some((armor * 0.5).ceil() as i32)
 }
 
 fn hud_sprite(g: &mut Gfx<'_>, theme: &theme::Theme, name: &str, rect: [f32; 4]) {
@@ -2411,30 +2513,34 @@ fn draw_el(
                 look.shadow,
             );
         }
-        // HealthElement: hearts in rows (or "health/max" past Max Health for Render).
+        // HealthElement: hearts in rows (or "health/max" past Max Health for Render). The layout is chosen from
+        // finite, clamped values before any loop.
         El::Hearts {
             health,
             max,
             absorb,
         } => {
-            let icons = ((max.ceil() + absorb.ceil()) / 2.0).ceil().max(1.0) as i32;
-            let line = num(h, "health_per_line").max(1.0) as i32;
-            if icons * 2 > num(h, "health_max") as i32 || on(h, "health_fractions") {
+            let (health, max, absorb) = (stat(*health), stat(*max), stat(*absorb));
+            let Some(l) = heart_icons(
+                max,
+                absorb,
+                num(h, "health_max"),
+                num(h, "health_per_line"),
+                on(h, "health_fractions"),
+            ) else {
                 hud_sprite(g, theme, "hud/heart/full", [x, y, 9.0, 9.0]);
-                let t = format!("§f{:.0}/{:.0}", (health + absorb).ceil(), max.ceil());
+                let t = hearts_text(health, max, absorb);
                 g.text(&t, [x + 10.0, y + 1.0], 0xFFFF_FFFF, look.shadow);
                 return;
-            }
+            };
             let hearts = health.round() * 0.5;
-            let per = icons.min(line);
-            let rows = (icons + line - 1) / line;
-            for i in (1..=icons).rev() {
-                let col = (i - 1) % per;
-                let row = (i - 1) / per;
+            for i in (1..=l.icons).rev() {
+                let col = (i - 1) % l.per;
+                let row = (i - 1) / l.per;
                 let px = x + 8.0 * col as f32;
-                let py = y + 4.0 * (rows - 1 - row) as f32;
+                let py = y + 4.0 * (l.rows - 1 - row) as f32;
                 hud_sprite(g, theme, "hud/heart/container", [px, py, 9.0, 9.0]);
-                let absorbing = i > (max * 0.5).ceil() as i32;
+                let absorbing = i as f32 > (max * 0.5).ceil();
                 let (full, half) = if absorbing {
                     ("hud/heart/absorbing_full", "hud/heart/absorbing_half")
                 } else {
@@ -2464,7 +2570,8 @@ fn draw_el(
         }
         // ArmorElement: armour icons (or the number past Max Armors for Render).
         El::Armor(a) => {
-            if *a > num(h, "armor_max") as f32 {
+            let a = stat(*a);
+            let Some(icons) = armor_icons(a, num(h, "armor_max")) else {
                 hud_sprite(g, theme, "hud/armor_full", [x, y, 9.0, 9.0]);
                 g.text(
                     &format!("§f{a:.0}"),
@@ -2473,9 +2580,8 @@ fn draw_el(
                     look.shadow,
                 );
                 return;
-            }
+            };
             let half = a * 0.5;
-            let icons = half.ceil() as i32;
             for i in 1..=icons {
                 let px = x + 8.0 * ((i - 1) % 10) as f32;
                 let py = y + 4.0 * ((i - 1) / 10) as f32;
@@ -3062,4 +3168,134 @@ pub fn spoken(b: &BuiltBox) -> String {
         .filter(|t| !t.trim().is_empty())
         .collect::<Vec<_>>()
         .join(". ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> StatOptions {
+        StatOptions {
+            armor_on: true,
+            armor_max: 20.0,
+            health_max: 40.0,
+            per_line: 10.0,
+            fractions: false,
+        }
+    }
+
+    fn hearts(max: f32) -> El {
+        El::Hearts {
+            health: max,
+            max,
+            absorb: 0.0,
+        }
+    }
+
+    #[test]
+    fn hearts_layout_for_normal_values() {
+        let l = heart_icons(20.0, 0.0, 40.0, 10.0, false).unwrap();
+        assert_eq!(
+            l,
+            HeartLayout {
+                icons: 10,
+                per: 10,
+                rows: 1
+            }
+        );
+        let l = heart_icons(30.0, 4.0, 40.0, 10.0, false).unwrap();
+        assert_eq!(
+            l,
+            HeartLayout {
+                icons: 17,
+                per: 10,
+                rows: 2
+            }
+        );
+        assert_eq!(heart_icons(41.0, 0.0, 40.0, 10.0, false), None);
+        assert_eq!(heart_icons(20.0, 0.0, 40.0, 10.0, true), None);
+        assert_eq!(armor_icons(20.0, 20.0), Some(10));
+        assert_eq!(armor_icons(21.0, 20.0), None);
+    }
+
+    #[test]
+    fn hostile_health_and_armour_draw_as_numbers() {
+        for bad in [
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            3.0e9,
+            -5.0,
+        ] {
+            // A huge option value is capped too, so the icons stay bounded whatever the player set.
+            for limit in [40.0, f64::MAX, f64::INFINITY, f64::NAN] {
+                if let Some(l) = heart_icons(bad, bad, limit, f64::MAX, false) {
+                    assert!(
+                        l.icons <= 1024 && l.rows <= 1024 && l.per >= 1,
+                        "{bad} {limit}: {l:?}"
+                    );
+                }
+                if let Some(n) = armor_icons(bad, limit) {
+                    assert!((0..=1024).contains(&n), "{bad} {limit}: {n}");
+                }
+            }
+            // Not finite or negative: drawn as 0 health; too large: the numbers.
+            let as_icons = heart_icons(bad, 0.0, 40.0, 10.0, false).is_some();
+            assert_eq!(as_icons, !bad.is_finite() || bad < 0.0, "{bad}");
+        }
+        assert!(stat(f32::NAN) == 0.0 && stat(f32::INFINITY) == 0.0 && stat(1.0e30) == 1_000_000.0);
+        // Per line 0 or NaN still lays out (one heart a row), no division by zero.
+        assert_eq!(heart_icons(4.0, 0.0, 40.0, 0.0, false).unwrap().rows, 2);
+        assert_eq!(
+            heart_icons(4.0, 0.0, 40.0, f64::NAN, false).unwrap().rows,
+            2
+        );
+    }
+
+    #[test]
+    fn armour_joins_the_hearts_row_found_after_removing_armour_rows() {
+        // Armour rows before the hearts: an index taken before they go would be past the end.
+        let mut lines = vec![
+            Line::text("title"),
+            Line::new().with(El::Armor(4.0)),
+            Line::new().with(El::Armor(6.0)),
+            Line::new().with(hearts(100.0)),
+        ];
+        merge_health_armor(&mut lines, 0.0, 30.0, &opts());
+        assert_eq!(lines.len(), 2);
+        // Both numbers (100 health, 30 armour): one line.
+        assert_eq!(
+            lines[1].els,
+            vec![hearts(100.0), El::Space(4.0), El::Armor(30.0)]
+        );
+
+        // Hearts as icons: the armour gets its own row right under them.
+        let mut lines = vec![
+            Line::text("title"),
+            Line::new().with(El::Armor(4.0)),
+            Line::new().with(hearts(20.0)),
+            Line::text("after"),
+        ];
+        merge_health_armor(&mut lines, 2.0, 8.0, &opts());
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[1].els,
+            vec![El::Hearts {
+                health: 20.0,
+                max: 20.0,
+                absorb: 2.0
+            }]
+        );
+        assert_eq!(lines[2].els, vec![El::Armor(8.0)]);
+        assert_eq!(lines[3], Line::text("after"));
+
+        // No hearts row: the armour row goes under the title; armour off or zero: only removed.
+        let mut lines = vec![Line::text("title"), Line::new().with(El::Armor(4.0))];
+        merge_health_armor(&mut lines, 0.0, 8.0, &opts());
+        assert_eq!(lines[1].els, vec![El::Armor(8.0)]);
+        let mut lines = vec![Line::text("title"), Line::new().with(El::Armor(4.0))];
+        merge_health_armor(&mut lines, 0.0, f32::NAN, &opts());
+        assert_eq!(lines, vec![Line::text("title")]);
+    }
 }
